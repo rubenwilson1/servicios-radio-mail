@@ -1,4 +1,4 @@
-name: Windows: pruebas del motor
+name: Pruebas del motor en Windows
 
 on:
   push:
