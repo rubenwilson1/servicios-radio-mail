@@ -214,7 +214,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.2-dev";
+const char* kAppVersion = "0.1.3-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -682,6 +682,13 @@ wxIMPLEMENT_APP(MailApp);
 bool MailApp::OnInit() {
   if (!wxApp::OnInit()) return false;
   SetAppName(wxT("Servicios de Radio Mail"));
+  // Un solo proceso: si ya hay una instancia abierta, esta se cierra sin hacer nada.
+  // El nombre lo usa también el instalador para saber que la app está en marcha.
+  HANDLE instancia = CreateMutexW(nullptr, TRUE, L"ServiciosRadioMailMutex");
+  if (instancia != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+    CloseHandle(instancia);
+    return false;
+  }
   MainFrame* frame = new MainFrame();
   frame->Show(true);
   return true;
