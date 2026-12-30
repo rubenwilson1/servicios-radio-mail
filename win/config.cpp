@@ -103,6 +103,8 @@ std::vector<AccountConfig> load_accounts() {
     else if (k == "smtp_starttls") cur.smtp_starttls = (v == "1");
     else if (k == "activa") cur.enabled = (v == "1");
     else if (k == "ultimo_uid") cur.last_uid = (unsigned)strtoul(v.c_str(), nullptr, 10);
+    else if (k == "auto") cur.auto_check = (v == "1");
+    else if (k == "minutos") cur.check_minutes = atoi(v.c_str());
     else if (k == "oauth") cur.oauth = (v == "1");
     else if (k == "renovar") cur.refresh_token = v;
   }
@@ -127,6 +129,8 @@ void save_accounts(const std::vector<AccountConfig>& accounts) {
     f << "smtp_starttls=" << (a.smtp_starttls ? 1 : 0) << "\n";
     f << "activa=" << (a.enabled ? 1 : 0) << "\n";
     f << "ultimo_uid=" << a.last_uid << "\n";
+    f << "auto=" << (a.auto_check ? 1 : 0) << "\n";
+    f << "minutos=" << a.check_minutes << "\n";
     f << "oauth=" << (a.oauth ? 1 : 0) << "\n";
     f << "renovar=" << (a.refresh_token.empty() ? std::string() : protect_secret(a.refresh_token)) << "\n";
   }

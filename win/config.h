@@ -19,6 +19,8 @@ struct AccountConfig {
   bool smtp_ssl = true;
   bool smtp_starttls = false;
   bool enabled = true;
+  bool auto_check = true;   // comprobar el correo sola
+  int check_minutes = 3;    // cada cuantos minutos (0 = no comprobar)
   unsigned last_uid = 0;  // newest message already announced
   // Gmail con OAuth: en vez de contraseña de aplicación se guarda un token de
   // renovación (cifrado en disco con DPAPI) y se piden tokens de acceso.

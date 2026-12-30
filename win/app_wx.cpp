@@ -84,6 +84,7 @@ struct AccountWorker {
   // Asi no se repiten intentos fallidos que acaban bloqueando la IP.
   bool clave_mala = false;
   int fallos_clave = 0;
+  long long last_check = 0;  // cuando se comprobo por ultima vez
   // OAuth: token de acceso en memoria y su caducidad (segundos unix).
   std::string access_token;
   long token_expires_at = 0;
@@ -152,6 +153,7 @@ bool ensure_conn(AccountWorker& a, std::string& err) {
   }
   a.clave_mala = false;
   a.fallos_clave = 0;
+  a.last_check = 0;
   return true;
 }
 
@@ -286,7 +288,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.17-dev";
+const char* kAppVersion = "0.1.18-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -391,6 +393,7 @@ class MainFrame : public wxFrame {
   void SaveAccounts();
   void AddAccountNow(const win::AccountConfig& cfg);
   void CheckAll(bool forzar = false);
+  void CheckDue();
   void CheckForUpdates(bool manual);
 
  private:
@@ -455,6 +458,8 @@ class AccountDialog : public wxDialog {
   void OnAuthTimer(wxTimerEvent&);
   void RefreshOauthState();
 
+  wxCheckBox* auto_ = nullptr;
+  wxTextCtrl* minutos_ = nullptr;
   wxCheckBox* oauth_ = nullptr;
   wxButton* auth_btn_ = nullptr;
   wxStaticText* auth_state_ = nullptr;
@@ -532,6 +537,16 @@ AccountDialog::AccountDialog(wxWindow* parent, const win::AccountConfig* existin
     wxLaunchDefaultBrowser(wxT("https://myaccount.google.com/apppasswords"));
   });
 
+  wxBoxSizer* auto_row = new wxBoxSizer(wxHORIZONTAL);
+  auto_ = new wxCheckBox(this, wxID_ANY, wxT("Comprobar el correo automáticamente cada"));
+  auto_->SetValue(true);
+  minutos_ = new wxTextCtrl(this, wxID_ANY, wxT("3"), wxDefaultPosition, wxSize(60, -1));
+  minutos_->SetName(wxT("Minutos entre comprobaciones"));
+  auto_row->Add(auto_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  auto_row->Add(minutos_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  auto_row->Add(new wxStaticText(this, wxID_ANY, wxT("minutos (mínimo 1)")), 0, wxALIGN_CENTER_VERTICAL);
+  v->Add(auto_row, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+
   oauth_ = new wxCheckBox(this, wxID_ANY,
                           wxT("Gmail con el inicio de sesión de Google (recomendado, sin contraseña de aplicación)"));
   v->Add(oauth_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
@@ -556,12 +571,15 @@ AccountDialog::AccountDialog(wxWindow* parent, const win::AccountConfig* existin
     smtp_ssl_->SetValue(cfg_.smtp_ssl);
     smtp_tls_->SetValue(cfg_.smtp_starttls);
     oauth_->SetValue(cfg_.oauth);
+    auto_->SetValue(cfg_.auto_check);
+    minutos_->SetValue(wxString::Format(wxT("%d"), cfg_.check_minutes));
   }
   email_->Bind(wxEVT_KILL_FOCUS, &AccountDialog::OnEmailChanged, this);
   Bind(wxEVT_BUTTON, &AccountDialog::OnSave, this, wxID_OK);
   auth_btn_->Bind(wxEVT_BUTTON, &AccountDialog::OnAuthorize, this);
   Bind(wxEVT_TIMER, &AccountDialog::OnAuthTimer, this, auth_timer_.GetId());
   oauth_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { RefreshOauthState(); });
+  auto_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { minutos_->Enable(auto_->GetValue()); });
   RefreshOauthState();
 }
 
@@ -660,6 +678,12 @@ void AccountDialog::OnSave(wxCommandEvent&) {
                  wxT("Servicios de Radio Mail"), wxOK | wxICON_INFORMATION, this);
     return;
   }
+  cfg_.auto_check = auto_->GetValue();
+  long minutos = 3;
+  if (!minutos_->GetValue().ToLong(&minutos)) minutos = 3;
+  if (minutos < 1) minutos = 1;
+  if (minutos > 1440) minutos = 1440;
+  cfg_.check_minutes = (int)minutos;
   cfg_.oauth = oauth_->GetValue();
   cfg_.name = U8(name_->GetValue());
   cfg_.email = U8(email);
@@ -961,9 +985,9 @@ MainFrame::MainFrame()
     e.Skip();
   });
 
-  Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckAll(false); }, check_timer_.GetId());
+  Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckDue(); }, check_timer_.GetId());
   Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckOutbox(); }, outbox_timer_.GetId());
-  check_timer_.Start(wxMax(1, settings_.check_minutes) * 60000);
+  check_timer_.Start(60000);  // cada minuto se mira que cuentas tocan
   outbox_timer_.Start(60000);
 
   // Ctrl+Alt+F4 llega por el atajo y también por aquí: cualquiera de las dos
@@ -1235,6 +1259,19 @@ void MainFrame::CheckForUpdates(bool manual) {
   }, req.GetId());
   req.Start();
   if (manual) Say(wxT("Buscando actualizaciones..."));
+}
+
+// Comprueba solo las cuentas a las que les toca: ni las que tienen la
+// comprobacion apagada ni las que rechazaron la contrasena.
+void MainFrame::CheckDue() {
+  long long ahora = (long long)::time(nullptr);
+  for (size_t i = 0; i < accounts_.size(); ++i) {
+    AccountWorker& a = *accounts_[i];
+    if (a.clave_mala || !a.cfg.auto_check || a.cfg.check_minutes < 1) continue;
+    if (a.last_check != 0 && ahora - a.last_check < (long long)a.cfg.check_minutes * 60) continue;
+    a.last_check = ahora;
+    Enqueue(i, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
+  }
 }
 
 void MainFrame::CheckAll(bool forzar) {
@@ -1526,6 +1563,7 @@ void MainFrame::UpdateAccount(size_t idx, const win::AccountConfig& cfg) {
   a.token_expires_at = 0;
   a.clave_mala = false;
   a.fallos_clave = 0;
+  a.last_check = 0;
   a.cfg = cfg;
   a.folders.clear();
   a.folders_loaded = false;
