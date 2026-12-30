@@ -22,6 +22,10 @@ std::string ImapClient::next_tag() {
 }
 
 bool ImapClient::fill(std::string& err) {
+  if (cancel_ && *cancel_) {
+    err = "Descarga cancelada";
+    return false;
+  }
   char b[4096];
   int n = t_->read_some(b, (int)sizeof b, err);
   if (n < 0) return false;

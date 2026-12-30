@@ -19,6 +19,7 @@
 #include <wx/uri.h>
 
 #include <atomic>
+#include <functional>
 #include <condition_variable>
 #include <ctime>
 #include <deque>
@@ -40,7 +41,7 @@ using namespace src;
 
 namespace {
 
-enum JobKind { JOB_FOLDERS = 1, JOB_HEADERS, JOB_BODY, JOB_CHECK, JOB_DELETE, JOB_SEND };
+enum JobKind { JOB_FOLDERS = 1, JOB_HEADERS, JOB_BODY, JOB_CHECK, JOB_DELETE, JOB_SEND, JOB_PROGRESS };
 
 struct Job {
   int kind = 0;
@@ -85,6 +86,7 @@ struct AccountWorker {
   bool clave_mala = false;
   int fallos_clave = 0;
   long long last_check = 0;  // cuando se comprobo por ultima vez
+  std::atomic<bool> cancelar{false};  // corta la descarga en curso
   // OAuth: token de acceso en memoria y su caducidad (segundos unix).
   std::string access_token;
   long token_expires_at = 0;
@@ -120,6 +122,39 @@ bool ensure_access_token(AccountWorker& a, std::string& err) {
 
 wxString W2(const std::string& s) { return wxString::FromUTF8(s.c_str()); }
 std::string U8(const wxString& s) { return std::string(s.utf8_str()); }
+
+// ------------------------------------------------------------------ lista de mensajes
+// Lista virtual: la ventana solo pide el texto de las filas que se ven, asi que
+// con miles de mensajes no se queda colgada al cargarlos.
+class MessageList : public wxListCtrl {
+ public:
+  explicit MessageList(wxWindow* parent)
+      : wxListCtrl(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                   wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_VIRTUAL | wxBORDER_SIMPLE) {}
+
+  void SetSource(const std::vector<ImapHeaderInfo>* fuente) {
+    fuente_ = fuente;
+    SetItemCount(fuente_ ? (long)fuente_->size() : 0);
+    Refresh();
+  }
+
+ protected:
+  wxString OnGetItemText(long fila, long columna) const override {
+    if (!fuente_ || fila < 0 || (size_t)fila >= fuente_->size()) return wxEmptyString;
+    const ImapHeaderInfo& h = (*fuente_)[(size_t)fila];
+    switch (columna) {
+      case 0: return h.seen ? wxT(" ") : wxT("Nuevo");
+      case 1: return W2(h.from);
+      case 2: return h.subject.empty() ? wxT("(sin asunto)") : W2(h.subject);
+      case 3: return W2(h.date);
+      default: return wxEmptyString;
+    }
+  }
+
+ private:
+  const std::vector<ImapHeaderInfo>* fuente_ = nullptr;
+};
+
 
 bool ensure_conn(AccountWorker& a, std::string& err) {
   if (a.imap) return true;
@@ -162,7 +197,8 @@ void drop_conn(AccountWorker& a) {
   a.tr.reset();
 }
 
-void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r) {
+void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r,
+                 const std::function<void(std::shared_ptr<Result>)>& avisar) {
   std::string err;
   r.kind = j.kind;
   r.account = idx;
@@ -178,7 +214,21 @@ void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r) {
       int exists = 0;
       long uv = 0;
       if (!a.imap->select_folder(U8(j.folder), exists, uv, err)) { r.error = W2(err); drop_conn(a); return; }
-      if (!a.imap->fetch_recent(exists, j.want, r.heads, err)) { r.error = W2(err); drop_conn(a); return; }
+      {
+        // Aviso de cuantos hay antes de empezar, para que sepa que esta trabajando.
+        std::shared_ptr<Result> aviso = std::make_shared<Result>();
+        aviso->kind = JOB_PROGRESS;
+        aviso->account = idx;
+        aviso->ok = true;
+        aviso->total = exists;
+        aviso->folder = j.folder;
+        avisar(aviso);
+      }
+      a.cancelar = false;
+      a.imap->set_cancel_flag(&a.cancelar);
+      bool bajado = a.imap->fetch_recent(exists, j.want, r.heads, err);
+      a.imap->set_cancel_flag(nullptr);
+      if (!bajado) { r.error = W2(err); drop_conn(a); return; }
       r.total = exists;
       r.folder = j.folder;
       r.ok = true;
@@ -288,7 +338,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.18-dev";
+const char* kAppVersion = "0.1.19-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -356,6 +406,7 @@ enum {
   ID_PANEL_MENSAJES,
   ID_CARGAR_MAS,
   ID_CARGAR_TODO,
+  ID_CANCELAR_DESCARGA,
   ID_ATAJOS,
   ID_ACERCA,
   ID_TRAY_ABRIR,
@@ -418,7 +469,7 @@ class MainFrame : public wxFrame {
   std::string SelectedMessageId() const;
 
   wxTreeCtrl* tree_ = nullptr;
-  wxListCtrl* list_ = nullptr;
+  MessageList* list_ = nullptr;
   wxSplitterWindow* split_main_ = nullptr;
   MailTray* tray_ = nullptr;
   wxTimer check_timer_;
@@ -942,8 +993,7 @@ MainFrame::MainFrame()
   tree_ = new wxTreeCtrl(split_main_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                          wxTR_HAS_BUTTONS | wxTR_LINES_AT_ROOT | wxTR_SINGLE | wxBORDER_SIMPLE);
   tree_->SetName(wxT("Carpetas"));
-  list_ = new wxListCtrl(split_main_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                         wxLC_REPORT | wxLC_SINGLE_SEL | wxBORDER_SIMPLE);
+  list_ = new MessageList(split_main_);
   list_->SetName(wxT("Mensajes"));
   list_->AppendColumn(wxT("Nuevo"), wxLIST_FORMAT_LEFT, 60);
   list_->AppendColumn(wxT("De"), wxLIST_FORMAT_LEFT, 220);
@@ -1072,6 +1122,7 @@ void MainFrame::BuildMenus() {
   ver->AppendSeparator();
   ver->Append(ID_CARGAR_MAS, wxT("Cargar mensajes anteriores\tCtrl+M"));
   ver->Append(ID_CARGAR_TODO, wxT("Cargar todos los mensajes de la carpeta\tCtrl+F5"));
+  ver->Append(ID_CANCELAR_DESCARGA, wxT("Cancelar la descarga de mensajes"));
   bar->Append(ver, wxT("&Ver"));
 
   wxMenu* mensajes = new wxMenu();
@@ -1132,6 +1183,11 @@ void MainFrame::BuildMenus() {
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { list_->SetFocus(); }, ID_PANEL_MENSAJES);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { LoadMore(); }, ID_CARGAR_MAS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { LoadAll(); }, ID_CARGAR_TODO);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+    if (cur_account_ < 0) return;
+    accounts_[(size_t)cur_account_]->cancelar = true;
+    Say(wxT("Cancelando la descarga..."));
+  }, ID_CANCELAR_DESCARGA);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     wxMessageBox(
         wxT("F5: actualizar la lista de correos del servidor\n"
@@ -1215,7 +1271,9 @@ void MainFrame::WorkerLoop(size_t idx) {
       a.jobs.pop_front();
     }
     std::shared_ptr<Result> r = std::make_shared<Result>();
-    process_job(idx, a, j, *r);
+    process_job(idx, a, j, *r, [this](std::shared_ptr<Result> aviso) {
+      CallAfter([this, aviso] { OnResult(aviso); });
+    });
     CallAfter([this, r] { OnResult(r); });
   }
 }
@@ -1311,7 +1369,7 @@ void MainFrame::PopulateTree() {
 void MainFrame::OpenFolder(size_t idx, const wxString& folder) {
   accounts_[idx]->open_folder = folder;
   accounts_[idx]->messages.clear();
-  list_->DeleteAllItems();
+  list_->SetSource(nullptr);
   want_ = 100;
   Job trabajo;
   trabajo.kind = JOB_HEADERS;
@@ -1550,7 +1608,7 @@ void MainFrame::RemoveAccount(size_t idx) {
   if (cur_account_ >= (int)accounts_.size()) cur_account_ = (int)accounts_.size() - 1;
   SaveAccounts();
   PopulateTree();
-  list_->DeleteAllItems();
+  list_->SetSource(nullptr);
   Say(wxT("Cuenta eliminada"));
 }
 
@@ -1571,7 +1629,7 @@ void MainFrame::UpdateAccount(size_t idx, const win::AccountConfig& cfg) {
   a.messages.clear();
   SaveAccounts();
   PopulateTree();
-  list_->DeleteAllItems();
+  list_->SetSource(nullptr);
   Enqueue(idx, Job{JOB_FOLDERS, wxEmptyString, 0, nullptr});
   Enqueue(idx, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
   Say(wxT("Cuenta actualizada: ") + W2(cfg.email));
@@ -1632,21 +1690,21 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
       a.folders_loaded = true;
       PopulateTree();
       break;
+    case JOB_PROGRESS:
+      Say(wxString::Format(wxT("Descargando %d mensajes de %s. Ver, Cancelar la descarga, para parar."),
+                           r->total, r->folder.c_str()));
+      break;
     case JOB_HEADERS:
       if (!r->ok) {
-        Say(wxT("No se pudo leer la carpeta: ") + r->error);
+        if (r->error.Find(wxT("cancelada")) != wxNOT_FOUND)
+          Say(wxT("Descarga cancelada"));
+        else
+          Say(wxT("No se pudo leer la carpeta: ") + r->error);
         break;
       }
       a.messages = r->heads;
       a.open_folder = r->folder;
-      list_->DeleteAllItems();
-      for (size_t i = 0; i < a.messages.size(); ++i) {
-        const ImapHeaderInfo& h = a.messages[i];
-        long row = list_->InsertItem((long)i, h.seen ? wxT(" ") : wxT("Nuevo"));
-        list_->SetItem(row, 1, W2(h.from));
-        list_->SetItem(row, 2, h.subject.empty() ? wxT("(sin asunto)") : W2(h.subject));
-        list_->SetItem(row, 3, W2(h.date));
-      }
+      list_->SetSource(&a.messages);
       last_total_ = r->total;
       if (r->total > (int)a.messages.size())
         Say(wxString::Format(wxT("%d de %d mensajes en %s. Ctrl+M carga los anteriores."),
