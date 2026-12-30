@@ -80,12 +80,28 @@ struct AccountWorker {
   std::condition_variable cv;
   std::deque<Job> jobs;
   bool stop = false;
+  // Contraseña rechazada: se deja de intentar sola hasta que edite la cuenta.
+  // Asi no se repiten intentos fallidos que acaban bloqueando la IP.
+  bool clave_mala = false;
+  int fallos_clave = 0;
   // OAuth: token de acceso en memoria y su caducidad (segundos unix).
   std::string access_token;
   long token_expires_at = 0;
 };
 
 // Pide un token de acceso para la cuenta, renovándolo si hace falta.
+// Reconoce los avisos con los que los servidores rechazan la contrasena.
+bool parece_clave_mala(const std::string& err) {
+  std::string e = to_lower(err);
+  return e.find("authenticationfailed") != std::string::npos ||
+         e.find("authentication failed") != std::string::npos ||
+         e.find("invalid credentials") != std::string::npos ||
+         e.find("login failed") != std::string::npos ||
+         e.find("invalid username or password") != std::string::npos ||
+         e.find("contrase") != std::string::npos ||
+         e.find("no se pudo autenticar") != std::string::npos;
+}
+
 bool ensure_access_token(AccountWorker& a, std::string& err) {
   long long ahora = (long long)::time(nullptr);
   if (!a.access_token.empty() && a.token_expires_at > ahora + 60) return true;
@@ -126,10 +142,16 @@ bool ensure_conn(AccountWorker& a, std::string& err) {
     autenticado = a.imap->login(a.cfg.user, a.cfg.password, err);
   }
   if (!autenticado) {
+    if (parece_clave_mala(err)) {
+      ++a.fallos_clave;
+      a.clave_mala = true;
+    }
     a.imap.reset();
     a.tr.reset();
     return false;
   }
+  a.clave_mala = false;
+  a.fallos_clave = 0;
   return true;
 }
 
@@ -211,6 +233,10 @@ void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r) {
         if (!ensure_access_token(a, terr)) { r.error = W2(terr); return; }
         if (!smtp.auth_xoauth2(a.cfg.user, a.access_token, e2)) { r.error = W2(e2); return; }
       } else if (!smtp.auth(a.cfg.user, a.cfg.password, e2)) {
+        if (parece_clave_mala(e2)) {
+          ++a.fallos_clave;
+          a.clave_mala = true;
+        }
         r.error = W2(e2);
         return;
       }
@@ -260,7 +286,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.16-dev";
+const char* kAppVersion = "0.1.17-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -364,7 +390,7 @@ class MainFrame : public wxFrame {
   void Compose(const wxString& to, const wxString& subject, const wxString& body, bool ask_schedule);
   void SaveAccounts();
   void AddAccountNow(const win::AccountConfig& cfg);
-  void CheckAll();
+  void CheckAll(bool forzar = false);
   void CheckForUpdates(bool manual);
 
  private:
@@ -934,7 +960,7 @@ MainFrame::MainFrame()
     e.Skip();
   });
 
-  Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckAll(); }, check_timer_.GetId());
+  Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckAll(false); }, check_timer_.GetId());
   Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckOutbox(); }, outbox_timer_.GetId());
   check_timer_.Start(wxMax(1, settings_.check_minutes) * 60000);
   outbox_timer_.Start(60000);
@@ -1047,7 +1073,7 @@ void MainFrame::BuildMenus() {
 
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { ShowAccountDialog(); }, ID_ANADIR_CUENTA);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { ShowAccountsDialog(); }, ID_CUENTAS);
-  Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckAll(); }, ID_COMPROBAR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckAll(true); }, ID_COMPROBAR);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { Destroy(); }, ID_SALIR);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckForUpdates(true); }, ID_ACTUALIZAR);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { Compose(wxEmptyString, wxEmptyString, wxEmptyString, false); },
@@ -1210,8 +1236,18 @@ void MainFrame::CheckForUpdates(bool manual) {
   if (manual) Say(wxT("Buscando actualizaciones..."));
 }
 
-void MainFrame::CheckAll() {
-  for (size_t i = 0; i < accounts_.size(); ++i) Enqueue(i, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
+void MainFrame::CheckAll(bool forzar) {
+  int paradas = 0;
+  for (size_t i = 0; i < accounts_.size(); ++i) {
+    if (accounts_[i]->clave_mala && !forzar) {
+      ++paradas;
+      continue;
+    }
+    Enqueue(i, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
+  }
+  if (paradas > 0)
+    Say(wxString::Format(wxT("Comprobación parada en %d cuenta(s) con la contraseña rechazada. "
+                             "Edita la cuenta para corregirla."), paradas));
   if (cur_account_ >= 0 && !accounts_[(size_t)cur_account_]->open_folder.IsEmpty())
     OpenFolder((size_t)cur_account_, accounts_[(size_t)cur_account_]->open_folder);
   Say(wxT("Comprobando el correo..."));
@@ -1224,6 +1260,7 @@ void MainFrame::PopulateTree() {
     AccountWorker& a = *accounts_[i];
     wxString label = W2(a.cfg.name.empty() ? a.cfg.email : a.cfg.name);
     label << wxT("  (") << W2(a.cfg.email) << wxT(")");
+    if (a.clave_mala) label << wxT("  - contraseña rechazada");
     wxTreeItemId acc = tree_->AppendItem(root, label);
     for (size_t f = 0; f < a.folders.size(); ++f) {
       wxTreeItemId item = tree_->AppendItem(acc, W2(a.folders[f].display));
@@ -1486,6 +1523,8 @@ void MainFrame::UpdateAccount(size_t idx, const win::AccountConfig& cfg) {
   drop_conn(a);
   a.access_token.clear();
   a.token_expires_at = 0;
+  a.clave_mala = false;
+  a.fallos_clave = 0;
   a.cfg = cfg;
   a.folders.clear();
   a.folders_loaded = false;
@@ -1542,7 +1581,12 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
   switch (r->kind) {
     case JOB_FOLDERS:
       if (!r->ok) {
-        Say(wxT("No se pudo abrir ") + W2(a.cfg.email) + wxT(": ") + r->error);
+        if (a.clave_mala)
+          Say(W2(a.cfg.email) + wxT(": el servidor no acepta la contraseña. He parado la "
+                                    "comprobación automática de esta cuenta para no bloquear la "
+                                    "dirección. Edita la cuenta y corrige la contraseña."));
+        else
+          Say(wxT("No se pudo abrir ") + W2(a.cfg.email) + wxT(": ") + r->error);
         break;
       }
       a.folders = r->folders;
@@ -1586,7 +1630,12 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
       }
       break;
     case JOB_CHECK:
-      if (!r->ok) break;
+      if (!r->ok) {
+        if (a.clave_mala)
+          Say(W2(a.cfg.email) + wxT(": el servidor no acepta la contraseña. Comprobación "
+                                    "automática parada hasta que edites la cuenta."));
+        break;
+      }
       if (r->new_mail) {
         unread_ += r->new_count;
         UpdateTrayTip();
