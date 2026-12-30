@@ -8,6 +8,7 @@
 #include <sspi.h>
 #include <schannel.h>
 #include <wincrypt.h>
+#include <shlobj.h>
 
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,23 @@
 
 namespace win {
 namespace {
+
+void tls_log(const std::string& linea) {
+  static std::string ruta;
+  if (ruta.empty()) {
+    char buf[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_APPDATA, nullptr, 0, buf)))
+      ruta = std::string(buf) + "\\Servicios de Radio Mail\\tls.log";
+    else
+      ruta = "tls.log";
+  }
+  FILE* f = fopen(ruta.c_str(), "a");
+  if (!f) return;
+  SYSTEMTIME st;
+  GetLocalTime(&st);
+  fprintf(f, "%02d:%02d:%02d %s\n", (int)st.wHour, (int)st.wMinute, (int)st.wSecond, linea.c_str());
+  fclose(f);
+}
 
 std::string win_error_text(const char* what, DWORD code) {
   char buf[64];
@@ -182,6 +200,13 @@ bool SchannelTransport::handshake(const std::string& host, std::string& err) {
   TimeStamp expiry;
   SECURITY_STATUS ss = AcquireCredentialsHandleW(nullptr, (SEC_WCHAR*)UNISP_NAME_W, SECPKG_CRED_OUTBOUND,
                                                  nullptr, &cred_data, nullptr, nullptr, cred, &expiry);
+  tls_log("---- conexion a " + host + " ----");
+  {
+    char l[160];
+    snprintf(l, sizeof l, "AcquireCredentialsHandle: 0x%lx, protocolos pedidos 0x%lx",
+             (unsigned long)ss, (unsigned long)cred_data.grbitEnabledProtocols);
+    tls_log(l);
+  }
   if (ss != SEC_E_OK) {
     delete cred;
     err = win_error_text("No se pudo preparar el cifrado", (DWORD)ss);
@@ -225,7 +250,14 @@ bool SchannelTransport::handshake(const std::string& host, std::string& err) {
     outdesc.pBuffers = &outbuf;
 
     ss = InitializeSecurityContextA(cred, first ? nullptr : ctx, (SEC_CHAR*)host.c_str(), req, 0, 0,
-                                    raw_.empty() ? nullptr : &indesc, 0, ctx, &outdesc, &flags, &expiry);
+                                    raw_.empty() ? nullptr : &indesc, 0, first ? nullptr : ctx, &outdesc,
+                                    &flags, &expiry);
+    {
+      char l[160];
+      snprintf(l, sizeof l, "InitializeSecurityContext ronda %d: entrada %lu, salida %lu, resultado 0x%lx",
+               rounds, (unsigned long)raw_.size(), (unsigned long)outbuf.cbBuffer, (unsigned long)ss);
+      tls_log(l);
+    }
     first = false;
     if (ss == SEC_I_CONTINUE_NEEDED || ss == SEC_E_OK || ss == SEC_I_INCOMPLETE_CREDENTIALS) {
       if (outbuf.pvBuffer && outbuf.cbBuffer) {
@@ -237,7 +269,12 @@ bool SchannelTransport::handshake(const std::string& host, std::string& err) {
         have_ctx_ = true;
         ctx_ = ctx;
         tls_ = true;
-        raw_.clear();
+        // Lo que el servidor haya mandado junto al ultimo mensaje del saludo
+        // (por ejemplo el saludo de IMAP) se queda para leerlo despues.
+        if (!raw_.empty() && indesc.cBuffers == 2 && inbufs[1].BufferType == SECBUFFER_EXTRA)
+          raw_.erase(0, raw_.size() - inbufs[1].cbBuffer);
+        else
+          raw_.clear();
         // Se apunta lo negociado: si algo falla despues, el aviso lo dice.
         SecPkgContext_ConnectionInfo info;
         memset(&info, 0, sizeof info);
@@ -254,6 +291,7 @@ bool SchannelTransport::handshake(const std::string& host, std::string& err) {
                    (unsigned long)info.dwProtocol, (unsigned long)info.aiCipher,
                    (unsigned long)info.dwCipherStrength);
           tls_info_ = buf;
+          tls_log(std::string("negociado: ") + buf);
         }
         return verify_certificate(host, err);
       }
@@ -319,6 +357,12 @@ bool SchannelTransport::write_all(const std::string& data, std::string& err) {
     if (ss != SEC_E_OK) {
       err = win_error_text("No se pudo cifrar el envío", (DWORD)ss);
       if (!tls_info_.empty()) err += " [" + tls_info_ + "]";
+      {
+        char l[200];
+        snprintf(l, sizeof l, "EncryptMessage fallo 0x%lx con %lu bytes (bloque %lu). %s",
+                 (unsigned long)ss, (unsigned long)data.size(), (unsigned long)chunk, tls_info_.c_str());
+        tls_log(l);
+      }
       return false;
     }
     for (int i = 0; i < 3; ++i) {

@@ -1064,9 +1064,10 @@ void MainFrame::BuildMenus() {
         wxT("Atajos de teclado"), wxOK | wxICON_INFORMATION, this);
   }, ID_ATAJOS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
-    wxMessageBox(wxT("Servicios de Radio Mail\nGestor de correo accesible, multicuenta y multiservidor.\n"
-                     "Servicios de Radio"),
-                 wxT("Acerca de"), wxOK | wxICON_INFORMATION, this);
+    wxString texto = wxT("Servicios de Radio Mail\nVersión ");
+    texto += W2(kAppVersion);
+    texto += wxT("\nGestor de correo accesible, multicuenta y multiservidor.\nServicios de Radio");
+    wxMessageBox(texto, wxT("Acerca de"), wxOK | wxICON_INFORMATION, this);
   }, ID_ACERCA);
 
   wxAcceleratorEntry entries[10];
