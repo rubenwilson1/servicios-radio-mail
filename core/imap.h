@@ -1,6 +1,7 @@
 // IMAP4rev1 client: enough of the protocol for a real mail client.
 // Own implementation, no libraries. Runs over any Transport (TLS provided there).
 #pragma once
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -53,7 +54,7 @@ class ImapClient {
   bool logout(std::string& err);
 
   // Si la bandera se pone a cierto, la descarga en curso se corta.
-  void set_cancel_flag(const bool* bandera) { cancel_ = bandera; }
+  void set_cancel_flag(const std::atomic<bool>* bandera) { cancel_ = bandera; }
 
   static std::string quote(const std::string& s);
   static std::string utf7_decode(const std::string& s);
@@ -93,7 +94,7 @@ class ImapClient {
   Transport* t_;
   std::string buf_;
   int tag_counter_ = 0;
-  const bool* cancel_ = nullptr;
+  const std::atomic<bool>* cancel_ = nullptr;
 };
 
 }  // namespace src

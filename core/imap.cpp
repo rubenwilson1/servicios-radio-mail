@@ -22,7 +22,7 @@ std::string ImapClient::next_tag() {
 }
 
 bool ImapClient::fill(std::string& err) {
-  if (cancel_ && *cancel_) {
+  if (cancel_ && cancel_->load()) {
     err = "Descarga cancelada";
     return false;
   }
