@@ -21,6 +21,7 @@
 #include <atomic>
 #include <functional>
 #include <condition_variable>
+#include <chrono>
 #include <ctime>
 #include <deque>
 #include <memory>
@@ -226,7 +227,22 @@ void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r,
       }
       a.cancelar = false;
       a.imap->set_cancel_flag(&a.cancelar);
-      bool bajado = a.imap->fetch_recent(exists, j.want, r.heads, err);
+      auto ultimo_aviso = std::make_shared<std::chrono::steady_clock::time_point>(
+          std::chrono::steady_clock::now());
+      bool bajado = a.imap->fetch_recent(exists, j.want, r.heads, err, [&](int hechos, int total_pedido) {
+        // Sin ser pesado: como mucho un aviso cada ocho segundos, y siempre el ultimo.
+        auto ahora = std::chrono::steady_clock::now();
+        if (hechos < total_pedido && ahora - *ultimo_aviso < std::chrono::seconds(8)) return;
+        *ultimo_aviso = ahora;
+        std::shared_ptr<Result> aviso = std::make_shared<Result>();
+        aviso->kind = JOB_PROGRESS;
+        aviso->account = idx;
+        aviso->ok = true;
+        aviso->total = exists;
+        aviso->new_count = hechos;
+        aviso->folder = wxString::Format(wxT("%s: %d de %d"), j.folder, hechos, total_pedido);
+        avisar(aviso);
+      });
       a.imap->set_cancel_flag(nullptr);
       if (!bajado) { r.error = W2(err); drop_conn(a); return; }
       r.total = exists;
@@ -338,7 +354,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.19-dev";
+const char* kAppVersion = "0.1.20-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -1691,8 +1707,11 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
       PopulateTree();
       break;
     case JOB_PROGRESS:
-      Say(wxString::Format(wxT("Descargando %d mensajes de %s. Ver, Cancelar la descarga, para parar."),
-                           r->total, r->folder.c_str()));
+      if (r->new_count > 0)
+        Say(wxString::Format(wxT("Descargando: %s"), r->folder.c_str()));
+      else
+        Say(wxString::Format(wxT("Descargando %d mensajes de %s. Ver, Cancelar la descarga, para parar."),
+                             r->total, r->folder.c_str()));
       break;
     case JOB_HEADERS:
       if (!r->ok) {

@@ -2,6 +2,7 @@
 // Own implementation, no libraries. Runs over any Transport (TLS provided there).
 #pragma once
 #include <atomic>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -46,7 +47,10 @@ class ImapClient {
   // Headers of the newest messages: first_uid..last_uid, or 1:* for everything.
   bool fetch_headers(unsigned first_uid, unsigned last_uid, std::vector<ImapHeaderInfo>& out, std::string& err);
   // Headers of the newest messages by sequence number (1 = oldest). Used for the message list.
-  bool fetch_recent(int total, int want, std::vector<ImapHeaderInfo>& out, std::string& err);
+  // Trae los ultimos 'want' mensajes, por tandas, avisando del avance.
+  // avance(hechos, total_pedido) se llama despues de cada tanda.
+  bool fetch_recent(int total, int want, std::vector<ImapHeaderInfo>& out, std::string& err,
+                    const std::function<void(int, int)>& avance = nullptr);
   bool fetch_body(unsigned uid, std::string& raw, std::string& err);
   // flags: e.g. "\\Seen", "\\Deleted"
   bool store_flags(unsigned uid, const std::vector<std::string>& flags, bool add, std::string& err);

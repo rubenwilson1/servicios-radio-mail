@@ -66,6 +66,18 @@ jobs:
           Copy-Item "$bin\*.dll" dlls -Force
           Get-ChildItem dlls | Select-Object -First 8 Name
 
+      - name: Cliente controlador de NVDA
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "cliente-nvda.zip"
+          $url = "https://download.nvaccess.org/releases/stable/nvda_2026.3.3_controllerClient.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "cliente-nvda") -Force
+          $dll = Join-Path $env:RUNNER_TEMP "cliente-nvda\x64\nvdaControllerClient.dll"
+          if (-not (Test-Path $dll)) { throw "no se encontro la DLL del cliente de NVDA" }
+          Copy-Item $dll "dlls\nvdaControllerClient64.dll" -Force
+          Get-Item "dlls\nvdaControllerClient64.dll" | Select-Object Name, Length
+
       - name: Instalar Inno Setup
         run: choco install innosetup --no-progress -y
 

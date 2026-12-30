@@ -313,13 +313,29 @@ bool ImapClient::fetch_headers(unsigned first_uid, unsigned last_uid, std::vecto
   return fetch_headers_cmd(range, true, out, err);
 }
 
-bool ImapClient::fetch_recent(int total, int want, std::vector<ImapHeaderInfo>& out, std::string& err) {
+bool ImapClient::fetch_recent(int total, int want, std::vector<ImapHeaderInfo>& out, std::string& err,
+                              const std::function<void(int, int)>& avance) {
   if (total <= 0) return true;
   int start = total - want + 1;
   if (start < 1) start = 1;
-  char range[64];
-  snprintf(range, sizeof range, "%d:*", start);
-  return fetch_headers_cmd(range, false, out, err);
+  const int tanda = 300;  // se pide por tandas para poder ir avisando
+  int pedidos = 0;
+  for (int desde = start; desde <= total; desde += tanda) {
+    if (cancel_ && cancel_->load()) {
+      err = "Descarga cancelada";
+      return false;
+    }
+    int hasta = desde + tanda - 1;
+    if (hasta > total) hasta = total;
+    char range[64];
+    snprintf(range, sizeof range, "%d:%d", desde, hasta);
+    std::vector<ImapHeaderInfo> parte;
+    if (!fetch_headers_cmd(range, false, parte, err)) return false;
+    for (auto& h : parte) out.push_back(h);
+    pedidos += hasta - desde + 1;
+    if (avance) avance(pedidos, total - start + 1);
+  }
+  return true;
 }
 
 bool ImapClient::parse_fetch(const Response& r, ImapHeaderInfo& info) {
