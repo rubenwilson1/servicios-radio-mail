@@ -918,7 +918,7 @@ void MainFrame::CheckForUpdates(bool manual) {
     return;
   }
   req.SetStorage(wxWebRequest::Storage_Memory);
-  req.Bind(wxEVT_WEBREQUEST_STATE, [this, manual](wxWebRequestEvent& evt) {
+  Bind(wxEVT_WEBREQUEST_STATE, [this, manual](wxWebRequestEvent& evt) {
     if (evt.GetState() == wxWebRequest::State_Completed) {
       wxString remote = evt.GetResponse().AsString().Trim().Trim(false);
       if (remote == wxString::FromUTF8(kAppVersion)) {
@@ -936,7 +936,7 @@ void MainFrame::CheckForUpdates(bool manual) {
       if (manual) wxMessageBox(wxT("No se pudo buscar actualizaciones; inténtalo más tarde."),
                                wxT("Servicios de Radio Mail"), wxOK | wxICON_INFORMATION, this);
     }
-  });
+  }, req.GetId());
   req.Start();
   if (manual) Say(wxT("Buscando actualizaciones..."));
 }
