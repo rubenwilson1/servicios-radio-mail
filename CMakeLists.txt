@@ -26,7 +26,7 @@ endforeach()
 
 if(WIN32)
   # Ventana wxWidgets: los controles nativos que NVDA lee sin trucos.
-  find_package(wxWidgets REQUIRED COMPONENTS core base adv)
+  find_package(wxWidgets REQUIRED COMPONENTS core base adv net)
   include(${wxWidgets_USE_FILE})
   add_executable(servicios_radio_correo WIN32
     win/app_wx.cpp
