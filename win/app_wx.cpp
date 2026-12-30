@@ -16,6 +16,8 @@
 #include <wx/dcmemory.h>
 #include <wx/tokenzr.h>
 #include <wx/webrequest.h>
+#include <wx/clipbrd.h>
+#include <wx/dataobj.h>
 #include <wx/uri.h>
 
 #include <algorithm>
@@ -336,7 +338,7 @@ void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r,
   }
 }
 
-wxString display_message(const Message& m) {
+wxString display_message(const Message& m, std::vector<std::string>* enlaces) {
   wxString out;
   out << wxT("De: ") << W2(m.from) << wxT("\n");
   out << wxT("Para: ") << W2(m.to) << wxT("\n");
@@ -351,7 +353,29 @@ wxString display_message(const Message& m) {
     }
     out << wxT("\n");
   }
-  out << wxT("\n") << W2(m.body_text);
+  // El cuerpo: si el correo trae HTML se saca de ahi, que es donde estan las
+  // direcciones de los enlaces. Las direcciones partidas se juntan.
+  std::string cuerpo = m.body_text;
+  if (!m.body_html.empty()) {
+    std::vector<std::string> del_html;
+    cuerpo = html_to_text(m.body_html, &del_html);
+    if (enlaces) {
+      for (const auto& e : del_html) {
+        bool ya = false;
+        for (const auto& x : *enlaces) ya = ya || x == e;
+        if (!ya) enlaces->push_back(e);
+      }
+    }
+  }
+  cuerpo = unir_urls_partidas(cuerpo);
+  if (enlaces) {
+    for (const auto& e : sacar_enlaces(cuerpo)) {
+      bool ya = false;
+      for (const auto& x : *enlaces) ya = ya || x == e;
+      if (!ya) enlaces->push_back(e);
+    }
+  }
+  out << wxT("\n") << W2(cuerpo);
   return out;
 }
 
@@ -977,16 +1001,57 @@ bool MailApp::OnInit() {
 // doble clic en la lista). No hay panel de vista previa.
 class MessageWindow : public wxFrame {
  public:
-  MessageWindow(wxWindow* parent, const wxString& subject, const wxString& text)
-      : wxFrame(parent, wxID_ANY, subject, wxDefaultPosition, wxSize(820, 600)) {
+  MessageWindow(wxWindow* parent, const wxString& subject, const wxString& text,
+                const std::vector<std::string>& enlaces)
+      : wxFrame(parent, wxID_ANY, subject, wxDefaultPosition, wxSize(820, 620)) {
     texto_ = new wxTextCtrl(this, wxID_ANY, text, wxDefaultPosition, wxDefaultSize,
                             wxTE_MULTILINE | wxTE_READONLY | wxBORDER_SIMPLE);
     texto_->SetName(wxT("Mensaje"));
     wxBoxSizer* v = new wxBoxSizer(wxVERTICAL);
     v->Add(texto_, 1, wxEXPAND);
+    if (!enlaces.empty()) {
+      wxStaticText* etiqueta = new wxStaticText(
+          this, wxID_ANY,
+          wxString::Format(wxT("Enlaces del mensaje (%d). Elige con las flechas y pulsa Intro para abrirlo."),
+                           (int)enlaces.size()));
+      enlaces_ = new wxListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 120));
+      enlaces_->SetName(wxT("Enlaces del mensaje"));
+      for (const auto& e : enlaces) enlaces_->Append(wxString::FromUTF8(e));
+      v->Add(etiqueta, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 6);
+      v->Add(enlaces_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 6);
+      enlaces_->Bind(wxEVT_LISTBOX_DCLICK, [this](wxCommandEvent&) { AbrirEnlace(); });
+      enlaces_->Bind(wxEVT_KEY_DOWN, [this](wxKeyEvent& e) {
+        int k = e.GetKeyCode();
+        if (k == WXK_RETURN || k == WXK_NUMPAD_ENTER) {
+          AbrirEnlace();
+          return;
+        }
+        if (k == 'C' && e.ControlDown()) {
+          CopiarEnlace();
+          return;
+        }
+        e.Skip();
+      });
+      // Tab pasa del texto a los enlaces, y Mayús+Tab vuelve.
+      texto_->Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
+        if (e.GetKeyCode() == WXK_TAB && !e.ShiftDown()) {
+          enlaces_->SetFocus();
+          return;
+        }
+        e.Skip();
+      });
+      enlaces_->Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
+        if (e.GetKeyCode() == WXK_TAB && e.ShiftDown()) {
+          texto_->SetFocus();
+          return;
+        }
+        e.Skip();
+      });
+    }
     SetSizer(v);
     CreateStatusBar();
-    SetStatusText(wxT("Esc o Alt+F4 para cerrar esta ventana"));
+    SetStatusText(enlaces.empty() ? wxT("Esc o Alt+F4 para cerrar esta ventana")
+                                  : wxT("Esc cierra. Tab va a los enlaces; Intro abre el elegido."));
     texto_->SetFocus();
     texto_->SetInsertionPoint(0);
     // Esc cierra solo esta ventana; Alt+F4 la cierra sin tocar la app.
@@ -1000,7 +1065,30 @@ class MessageWindow : public wxFrame {
   }
 
  private:
+  void AbrirEnlace() {
+    if (!enlaces_) return;
+    int sel = enlaces_->GetSelection();
+    if (sel == wxNOT_FOUND) return;
+    wxString url = enlaces_->GetString((unsigned)sel);
+    if (url.empty()) return;
+    if (!wxLaunchDefaultBrowser(url)) SetStatusText(wxT("No se pudo abrir el navegador"));
+    else SetStatusText(wxT("Abriendo: ") + url);
+  }
+
+  void CopiarEnlace() {
+    if (!enlaces_) return;
+    int sel = enlaces_->GetSelection();
+    if (sel == wxNOT_FOUND) return;
+    wxString url = enlaces_->GetString((unsigned)sel);
+    if (wxTheClipboard->Open()) {
+      wxTheClipboard->SetData(new wxTextDataObject(url));
+      wxTheClipboard->Close();
+      SetStatusText(wxT("Enlace copiado: ") + url);
+    }
+  }
+
   wxTextCtrl* texto_ = nullptr;
+  wxListBox* enlaces_ = nullptr;
 };
 
 // ------------------------------------------------------------------ MainFrame
@@ -1780,7 +1868,9 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
         Message m = parse_message(r->raw);
         a.attachments = m.attachments;
         wxString asunto = m.subject.empty() ? wxString(wxT("(sin asunto)")) : W2(m.subject);
-        MessageWindow* ventana = new MessageWindow(this, asunto, display_message(m));
+        std::vector<std::string> enlaces;
+        wxString cuerpo = display_message(m, &enlaces);
+        MessageWindow* ventana = new MessageWindow(this, asunto, cuerpo, enlaces);
         ventana->Show();
       }
       break;

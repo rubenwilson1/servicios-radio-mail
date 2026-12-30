@@ -300,24 +300,86 @@ std::string decode_html_entities(const std::string& s) {
   return out;
 }
 
-std::string html_to_text(const std::string& html) {
+// Valor de un atributo dentro de una etiqueta ya pasada a minusculas.
+static std::string atributo(const std::string& tag, const std::string& nombre) {
+  std::string low = to_lower(tag);
+  std::string clave = nombre + "=";
+  size_t p = low.find(clave);
+  while (p != std::string::npos) {
+    bool suelto = (p == 0) || !(isalnum((unsigned char)low[p - 1]) || low[p - 1] == '-');
+    if (suelto) break;
+    p = low.find(clave, p + 1);
+  }
+  if (p == std::string::npos) return "";
+  size_t v = p + clave.size();
+  if (v >= tag.size()) return "";
+  std::string out;
+  if (tag[v] == '"' || tag[v] == '\'') {
+    char q = tag[v++];
+    size_t e = tag.find(q, v);
+    if (e == std::string::npos) e = tag.size();
+    out = tag.substr(v, e - v);
+  } else {
+    size_t e = tag.find_first_of(" \t\r\n", v);
+    if (e == std::string::npos) e = tag.size();
+    out = tag.substr(v, e - v);
+  }
+  return decode_html_entities(out);
+}
+
+std::string html_to_text(const std::string& html, std::vector<std::string>* enlaces) {
   std::string out;
   std::string lower = to_lower(html);
   size_t i = 0;
+  size_t ancla_inicio = std::string::npos;
+  std::string ancla_href;
   while (i < html.size()) {
     char c = html[i];
     if (c != '<') { out.push_back(c); ++i; continue; }
     size_t close = html.find('>', i);
     if (close == std::string::npos) break;
-    std::string tag = to_lower(trim(html.substr(i + 1, close - i - 1)));
+    std::string tag_orig = trim(html.substr(i + 1, close - i - 1));
+    std::string tag = to_lower(tag_orig);
+    bool cierre = !tag.empty() && tag[0] == '/';
+    std::string cuerpo_tag = cierre ? trim(tag.substr(1)) : tag;
     // Cut attributes for the comparison.
-    size_t sp = tag.find_first_of(" \t\r\n/");
-    std::string name = (sp == std::string::npos) ? tag : tag.substr(0, sp);
+    size_t sp = cuerpo_tag.find_first_of(" \t\r\n/");
+    std::string name = (sp == std::string::npos) ? cuerpo_tag : cuerpo_tag.substr(0, sp);
+    if (cierre) {
+      // Al cerrar un enlace, se apunta la direccion si el texto no era ya la
+      // direccion: asi los correos en HTML dejan ver y copiar el enlace.
+      if (name == "a" && ancla_inicio != std::string::npos) {
+        std::string visible = trim(out.substr(ancla_inicio));
+        if (!ancla_href.empty()) {
+          std::string href = ancla_href;
+          if (to_lower(href).rfind("mailto:", 0) == 0) href = href.substr(7);
+          bool igual = to_lower(trim(visible)) == to_lower(href);
+          if (visible.empty()) {
+            out += href;
+          } else if (!igual) {
+            out += " <" + href + ">";
+          }
+          if (enlaces && to_lower(ancla_href).rfind("http", 0) == 0) {
+            bool ya = false;
+            for (const auto& e : *enlaces)
+              if (to_lower(e) == to_lower(ancla_href)) ya = true;
+            if (!ya) enlaces->push_back(ancla_href);
+          }
+        }
+        ancla_inicio = std::string::npos;
+        ancla_href.clear();
+      }
+      i = close + 1;
+      continue;
+    }
     if (name == "br" || name == "p" || name == "div" || name == "tr" || name == "li" ||
         name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "blockquote") {
       if (!out.empty() && out.back() != '\n') out.push_back('\n');
     } else if (name == "td" || name == "th") {
       if (!out.empty() && out.back() != '\n' && out.back() != ' ') out.push_back(' ');
+    } else if (name == "a") {
+      ancla_href = atributo(tag_orig, "href");
+      ancla_inicio = out.size();
     } else if (name == "style" || name == "script" || name == "head") {
       // Skip the element content entirely.
       std::string endtag = "</" + name;
@@ -348,6 +410,110 @@ std::string html_to_text(const std::string& html) {
     }
   }
   return trim(cleaned);
+}
+
+// Caracteres con los que puede seguir una direccion partida en dos lineas.
+static bool sigue_url(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '%' ||
+         c == '&' || c == '=' || c == '?' || c == '-' || c == '_' || c == '.' ||
+         c == '~' || c == '+' || c == '#';
+}
+
+static bool corta_url(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '<' || c == '>' ||
+         c == '"' || c == '\'';
+}
+
+std::string unir_urls_partidas(const std::string& texto) {
+  std::string low = to_lower(texto);
+  std::string out;
+  size_t i = 0;
+  while (i < texto.size()) {
+    size_t mejor = std::string::npos;
+    for (const char* pre : {"https://", "http://", "www."}) {
+      size_t p = low.find(pre, i);
+      if (p != std::string::npos && (mejor == std::string::npos || p < mejor)) mejor = p;
+    }
+    if (mejor == std::string::npos) {
+      out.append(texto, i, std::string::npos);
+      break;
+    }
+    out.append(texto, i, mejor - i);
+    size_t j = mejor;
+    std::string url;
+    while (j < texto.size() && !corta_url(texto[j])) {
+      url.push_back(texto[j]);
+      ++j;
+    }
+    // Si la direccion acaba justo al final de la linea y la siguiente empieza
+    // como una continuacion (minuscula, numero o signo), se pega.
+    while (j < texto.size() && (texto[j] == '\r' || texto[j] == '\n')) {
+      size_t k = j;
+      while (k < texto.size() && (texto[k] == '\r' || texto[k] == '\n')) ++k;
+      if (k >= texto.size() || !sigue_url(texto[k])) break;
+      size_t f = k;
+      while (f < texto.size() && !corta_url(texto[f])) ++f;
+      if (f - k < 2) break;
+      std::string siguiente = texto.substr(k, f - k);
+      bool signo = false;
+      for (char c : siguiente)
+        if (c == '/' || c == '.' || c == '-' || c == '_' || c == '=' || c == '?' ||
+            c == '&' || c == '%' || c == '+' || c == '#')
+          signo = true;
+      char ult = url.empty() ? ' ' : url.back();
+      bool por_signo = !(isalnum((unsigned char)ult));
+      // Una palabra corriente detras de una direccion completa no se pega;
+      // una continuacion cortada a mitad si (sin mayuscula, sin acentos y con
+      // la ultima parte de la ruta sin punto).
+      bool solo_minusculas = siguiente.size() >= 3;
+      for (char c : siguiente) {
+        bool vale = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '-';
+        if (!vale) solo_minusculas = false;
+      }
+      size_t barra = url.rfind('/');
+      std::string ultima_parte = (barra == std::string::npos) ? url : url.substr(barra + 1);
+      bool sin_punto = ultima_parte.find('.') == std::string::npos;
+      if (!signo && !por_signo && !(solo_minusculas && sin_punto)) break;
+      url += siguiente;
+      j = f;
+    }
+    out += url;
+    i = j;
+  }
+  return out;
+}
+
+std::vector<std::string> sacar_enlaces(const std::string& texto) {
+  std::vector<std::string> out;
+  std::string junto = unir_urls_partidas(texto);
+  std::string low = to_lower(junto);
+  size_t i = 0;
+  while (i < low.size()) {
+    size_t mejor = std::string::npos;
+    for (const char* pre : {"https://", "http://", "www."}) {
+      size_t p = low.find(pre, i);
+      if (p != std::string::npos && (mejor == std::string::npos || p < mejor)) mejor = p;
+    }
+    if (mejor == std::string::npos) break;
+    size_t j = mejor;
+    std::string url;
+    while (j < junto.size() && !corta_url(junto[j])) {
+      url.push_back(junto[j]);
+      ++j;
+    }
+    while (!url.empty() && (url.back() == '.' || url.back() == ',' || url.back() == ';' ||
+                            url.back() == ')' || url.back() == ':'))
+      url.pop_back();
+    if (url.size() > 8) {
+      std::string completa = (to_lower(url).rfind("www.", 0) == 0) ? ("http://" + url) : url;
+      bool ya = false;
+      for (const auto& e : out)
+        if (to_lower(e) == to_lower(completa)) ya = true;
+      if (!ya) out.push_back(completa);
+    }
+    i = (j > mejor) ? j : mejor + 1;
+  }
+  return out;
 }
 
 std::string format_rfc2822_date(long long unix_seconds) {

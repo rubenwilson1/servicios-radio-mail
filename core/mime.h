@@ -51,7 +51,13 @@ Part parse_entity(const std::string& raw);  // headers + body together
 Message parse_message(const std::string& raw);
 
 // Display helpers
-std::string html_to_text(const std::string& html);
+// Convierte HTML a texto. Si se pasa 'enlaces', ademas apunta las direcciones
+// de los enlaces (href) para poder abrirlas desde el programa.
+std::string html_to_text(const std::string& html, std::vector<std::string>* enlaces = nullptr);
+// Junta las direcciones que vienen partidas en varias lineas.
+std::string unir_urls_partidas(const std::string& texto);
+// Saca las direcciones que aparecen en un texto, sin repetir.
+std::vector<std::string> sacar_enlaces(const std::string& texto);
 std::string decode_html_entities(const std::string& s);
 
 // Outgoing

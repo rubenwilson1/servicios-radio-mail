@@ -90,6 +90,40 @@ int main() {
   check(rt.attachments.size() == 1, "adjunto ida y vuelta");
   if (rt.attachments.size() == 1) eq(rt.attachments[0].data, "contenido", "datos del adjunto ida y vuelta");
 
+  // Enlaces: los correos en HTML dejan ver la direccion, y las direcciones
+  // partidas en dos lineas se juntan.
+  {
+    std::vector<std::string> enlaces;
+    std::string txt = html_to_text(
+        "<p>Mira <a href=\"https://ServiciosDeRadio.com/Software/Updates/X.exe\">la descarga</a></p>"
+        "<p>Y esto: <a href=\"https://example.com/a/b\">https://example.com/a/b</a></p>",
+        &enlaces);
+    check(txt.find("<https://ServiciosDeRadio.com/Software/Updates/X.exe>") != std::string::npos,
+          "el texto del enlace aparece en el cuerpo");
+    check(txt.find("<https://example.com/a/b>") == std::string::npos,
+          "si el texto ya es la direccion, no se repite");
+    check(enlaces.size() == 2, "se apuntan los dos enlaces del HTML");
+    if (!enlaces.empty())
+      eq(enlaces[0], "https://ServiciosDeRadio.com/Software/Updates/X.exe",
+         "la direccion conserva mayusculas");
+
+    std::string partida = "Descarga aqui:\nhttps://example.com/ficheros/muy\n/largo/que/seg\nuiendo\n";
+    eq(unir_urls_partidas(partida),
+       "Descarga aqui:\nhttps://example.com/ficheros/muy/largo/que/seguiendo\n",
+       "se junta la direccion partida en varias lineas");
+
+    std::string frase = "Mira esto https://example.com/x\nGracias por todo";
+    eq(unir_urls_partidas(frase), frase, "no se pega la palabra siguiente si empieza frase");
+
+    std::vector<std::string> s = sacar_enlaces(
+        "Uno https://a.example.com/uno. Otro www.ejemplo.es/dos, y https://a.example.com/uno");
+    check(s.size() == 2, "dos enlaces distintos, sin repetir");
+    if (s.size() == 2) {
+      eq(s[0], "https://a.example.com/uno", "sin el punto final");
+      eq(s[1], "http://www.ejemplo.es/dos", "sin la coma y con http delante");
+    }
+  }
+
   if (g_failures) {
     printf("%d fallos en mime\n", g_failures);
     return 1;
