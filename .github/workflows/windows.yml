@@ -10,6 +10,8 @@ jobs:
     runs-on: windows-latest
     env:
       VCPKG_ROOT: C:\vcpkg
+      VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-cache,readwrite
+      VCPKG_DEFAULT_TRIPLET: x64-windows
     steps:
       - uses: actions/checkout@v4
 
@@ -18,8 +20,10 @@ jobs:
         with:
           path: |
             C:\vcpkg\installed
-            C:\vcpkg\packages
-          key: vcpkg-wxwidgets-1
+            C:\vcpkg-cache
+          key: vcpkg-wx-3.2.6
+          restore-keys: |
+            vcpkg-wx-
 
       - name: Preparar vcpkg
         shell: pwsh
