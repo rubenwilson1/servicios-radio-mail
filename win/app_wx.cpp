@@ -256,7 +256,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.12-dev";
+const char* kAppVersion = "0.1.13-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -994,7 +994,6 @@ void MainFrame::BuildMenus() {
   wxMenuBar* bar = new wxMenuBar();
 
   wxMenu* archivo = new wxMenu();
-  archivo->Append(ID_ANADIR_CUENTA, wxT("Añadir cuenta...\tCtrl+A"));
   archivo->Append(ID_CUENTAS, wxT("Cuentas..."));
   archivo->Append(ID_COMPROBAR, wxT("Comprobar correo ahora\tF5"));
   archivo->AppendSeparator();
@@ -1078,7 +1077,6 @@ void MainFrame::BuildMenus() {
             "Intro: abrir el mensaje en una ventana nueva\n"
             "Supr: eliminar el mensaje\n"
             "F6: ir a las carpetas\n"
-            "Ctrl+A: añadir una cuenta\n"
             "Ctrl+U o Ctrl+Alt+U: buscar actualizaciones\n"
             "Alt+F4: cerrar a la bandeja del sistema\n"
             "Ctrl+Alt+F4: cerrar del todo (desde cualquier ventana)"),
@@ -1091,7 +1089,7 @@ void MainFrame::BuildMenus() {
     wxMessageBox(texto, wxT("Acerca de"), wxOK | wxICON_INFORMATION, this);
   }, ID_ACERCA);
 
-  wxAcceleratorEntry entries[10];
+  wxAcceleratorEntry entries[9];
   entries[0].Set(wxACCEL_NORMAL, WXK_F5, ID_COMPROBAR);
   entries[1].Set(wxACCEL_CTRL, 'N', ID_NUEVO);
   entries[2].Set(wxACCEL_CTRL | wxACCEL_SHIFT, 'N', ID_PROGRAMAR);
@@ -1100,10 +1098,9 @@ void MainFrame::BuildMenus() {
   entries[5].Set(wxACCEL_NORMAL, WXK_F6, ID_PANEL_CARPETAS);
   entries[6].Set(wxACCEL_CTRL, 'U', ID_ACTUALIZAR);
   entries[7].Set(wxACCEL_CTRL | wxACCEL_ALT, 'U', ID_ACTUALIZAR);
-  entries[8].Set(wxACCEL_CTRL, 'A', ID_ANADIR_CUENTA);
   // Ctrl+Alt+F4 cierra de verdad, sin pasar por la bandeja.
-  entries[9].Set(wxACCEL_CTRL | wxACCEL_ALT, WXK_F4, ID_SALIR);
-  wxAcceleratorTable accel(10, entries);
+  entries[8].Set(wxACCEL_CTRL | wxACCEL_ALT, WXK_F4, ID_SALIR);
+  wxAcceleratorTable accel(9, entries);
   SetAcceleratorTable(accel);
 }
 
