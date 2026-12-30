@@ -172,7 +172,11 @@ bool SchannelTransport::handshake(const std::string& host, std::string& err) {
   SCHANNEL_CRED cred_data;
   memset(&cred_data, 0, sizeof cred_data);
   cred_data.dwVersion = SCHANNEL_CRED_VERSION;
-  cred_data.grbitEnabledProtocols = 0;  // let Windows pick TLS 1.2/1.3
+  // Solo TLS 1.2: la via clasica de SChannel (InitializeSecurityContext +
+  // EncryptMessage) no sabe cifrar cuando el servidor negocia TLS 1.3 y falla
+  // con SEC_E_ENCRYPT_FAILURE (0x80090329), que es lo que pasaba con Gmail.
+  // Gmail, Outlook y demas servidores actuales hablan TLS 1.2 sin problema.
+  cred_data.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
   cred_data.dwFlags = SCH_CRED_AUTO_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
   CredHandle* cred = new CredHandle();
   TimeStamp expiry;
