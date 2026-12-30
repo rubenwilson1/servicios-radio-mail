@@ -256,7 +256,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.11-dev";
+const char* kAppVersion = "0.1.12-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -383,9 +383,7 @@ class MainFrame : public wxFrame {
 
   wxTreeCtrl* tree_ = nullptr;
   wxListCtrl* list_ = nullptr;
-  wxTextCtrl* read_ = nullptr;
   wxSplitterWindow* split_main_ = nullptr;
-  wxSplitterWindow* split_right_ = nullptr;
   MailTray* tray_ = nullptr;
   wxTimer check_timer_;
   wxTimer outbox_timer_;
@@ -840,6 +838,37 @@ bool MailApp::OnInit() {
   return true;
 }
 
+// ------------------------------------------------------------------ ventana de mensaje
+// Cada mensaje se abre en su propia ventana, solo cuando él lo pide (Intro o
+// doble clic en la lista). No hay panel de vista previa.
+class MessageWindow : public wxFrame {
+ public:
+  MessageWindow(wxWindow* parent, const wxString& subject, const wxString& text)
+      : wxFrame(parent, wxID_ANY, subject, wxDefaultPosition, wxSize(820, 600)) {
+    texto_ = new wxTextCtrl(this, wxID_ANY, text, wxDefaultPosition, wxDefaultSize,
+                            wxTE_MULTILINE | wxTE_READONLY | wxBORDER_SIMPLE);
+    texto_->SetName(wxT("Mensaje"));
+    wxBoxSizer* v = new wxBoxSizer(wxVERTICAL);
+    v->Add(texto_, 1, wxEXPAND);
+    SetSizer(v);
+    CreateStatusBar();
+    SetStatusText(wxT("Esc o Alt+F4 para cerrar esta ventana"));
+    texto_->SetFocus();
+    texto_->SetInsertionPoint(0);
+    // Esc cierra solo esta ventana; Alt+F4 la cierra sin tocar la app.
+    Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
+      if (e.GetKeyCode() == WXK_ESCAPE) {
+        Close(true);
+        return;
+      }
+      e.Skip();
+    });
+  }
+
+ private:
+  wxTextCtrl* texto_ = nullptr;
+};
+
 // ------------------------------------------------------------------ MainFrame
 MainFrame::MainFrame()
     : wxFrame(nullptr, wxID_ANY, wxT("Servicios de Radio Mail"), wxDefaultPosition, wxSize(1000, 660)),
@@ -853,21 +882,15 @@ MainFrame::MainFrame()
   tree_ = new wxTreeCtrl(split_main_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                          wxTR_HAS_BUTTONS | wxTR_LINES_AT_ROOT | wxTR_SINGLE | wxBORDER_SIMPLE);
   tree_->SetName(wxT("Carpetas"));
-  split_right_ = new wxSplitterWindow(split_main_, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_LIVE_UPDATE);
-  list_ = new wxListCtrl(split_right_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+  list_ = new wxListCtrl(split_main_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                          wxLC_REPORT | wxLC_SINGLE_SEL | wxBORDER_SIMPLE);
   list_->SetName(wxT("Mensajes"));
   list_->AppendColumn(wxT("Nuevo"), wxLIST_FORMAT_LEFT, 60);
   list_->AppendColumn(wxT("De"), wxLIST_FORMAT_LEFT, 220);
   list_->AppendColumn(wxT("Asunto"), wxLIST_FORMAT_LEFT, 320);
   list_->AppendColumn(wxT("Fecha"), wxLIST_FORMAT_LEFT, 170);
-  read_ = new wxTextCtrl(split_right_, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
-                         wxTE_MULTILINE | wxTE_READONLY | wxBORDER_SIMPLE);
-  read_->SetName(wxT("Lectura del mensaje"));
-  split_right_->SplitHorizontally(list_, read_, 240);
-  split_main_->SplitVertically(tree_, split_right_, 260);
-  split_main_->SetMinimumPaneSize(120);
-  split_right_->SetMinimumPaneSize(120);
+  split_main_->SplitVertically(tree_, list_, 260);
+  split_main_->SetMinimumPaneSize(140);
 
   wxBoxSizer* s = new wxBoxSizer(wxVERTICAL);
   s->Add(split_main_, 1, wxEXPAND);
@@ -893,7 +916,6 @@ MainFrame::MainFrame()
       Enqueue(acc, Job{JOB_FOLDERS, wxEmptyString, 0, nullptr});
   });
 
-  list_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) { OpenSelectedMessage(); });
   list_->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent&) { OpenSelectedMessage(); });
   list_->Bind(wxEVT_KEY_DOWN, [this](wxKeyEvent& e) {
     if (e.GetKeyCode() == WXK_DELETE) {
@@ -988,7 +1010,6 @@ void MainFrame::BuildMenus() {
   wxMenu* ver = new wxMenu();
   ver->Append(ID_PANEL_CARPETAS, wxT("Ir a las carpetas\tF6"));
   ver->Append(ID_PANEL_MENSAJES, wxT("Ir a los mensajes"));
-  ver->Append(ID_PANEL_LECTURA, wxT("Ir a la lectura"));
   bar->Append(ver, wxT("&Ver"));
 
   wxMenu* mensajes = new wxMenu();
@@ -1047,7 +1068,6 @@ void MainFrame::BuildMenus() {
   }, ID_GUARDAR_ADJUNTOS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { tree_->SetFocus(); }, ID_PANEL_CARPETAS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { list_->SetFocus(); }, ID_PANEL_MENSAJES);
-  Bind(wxEVT_MENU, [this](wxCommandEvent&) { read_->SetFocus(); }, ID_PANEL_LECTURA);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     wxMessageBox(
         wxT("F5: actualizar la lista de correos del servidor\n"
@@ -1055,6 +1075,7 @@ void MainFrame::BuildMenus() {
             "Ctrl+Mayús+N: programar un envío\n"
             "Ctrl+R: responder\n"
             "Ctrl+Mayús+R: reenviar\n"
+            "Intro: abrir el mensaje en una ventana nueva\n"
             "Supr: eliminar el mensaje\n"
             "F6: ir a las carpetas\n"
             "Ctrl+A: añadir una cuenta\n"
@@ -1199,7 +1220,6 @@ void MainFrame::OpenFolder(size_t idx, const wxString& folder) {
   accounts_[idx]->open_folder = folder;
   accounts_[idx]->messages.clear();
   list_->DeleteAllItems();
-  read_->SetValue(wxEmptyString);
   Enqueue(idx, Job{JOB_HEADERS, folder, 0, nullptr});
   Say(wxString::Format(wxT("Abriendo %s..."), folder.c_str()));
 }
@@ -1401,7 +1421,6 @@ void MainFrame::RemoveAccount(size_t idx) {
   SaveAccounts();
   PopulateTree();
   list_->DeleteAllItems();
-  read_->SetValue(wxEmptyString);
   Say(wxT("Cuenta eliminada"));
 }
 
@@ -1420,7 +1439,6 @@ void MainFrame::UpdateAccount(size_t idx, const win::AccountConfig& cfg) {
   SaveAccounts();
   PopulateTree();
   list_->DeleteAllItems();
-  read_->SetValue(wxEmptyString);
   Enqueue(idx, Job{JOB_FOLDERS, wxEmptyString, 0, nullptr});
   Enqueue(idx, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
   Say(wxT("Cuenta actualizada: ") + W2(cfg.email));
@@ -1502,8 +1520,9 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
       {
         Message m = parse_message(r->raw);
         a.attachments = m.attachments;
-        read_->SetValue(display_message(m));
-        read_->SetFocus();
+        wxString asunto = m.subject.empty() ? wxString(wxT("(sin asunto)")) : W2(m.subject);
+        MessageWindow* ventana = new MessageWindow(this, asunto, display_message(m));
+        ventana->Show();
       }
       break;
     case JOB_CHECK:
