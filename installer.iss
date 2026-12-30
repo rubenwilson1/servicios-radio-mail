@@ -2,7 +2,7 @@
 ; Instala encima de la versión que haya, con icono en el escritorio y actualización silenciosa.
 [Setup]
 AppName=Servicios de Radio Mail
-AppVersion=0.1.20
+AppVersion=0.1.21
 LicenseFile=LICENCIA.txt
 AppPublisher=Servicios de Radio
 AppPublisherURL=https://serviciosderadio.com

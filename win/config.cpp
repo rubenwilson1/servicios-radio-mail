@@ -149,6 +149,7 @@ Settings load_settings() {
     else if (k == "avisos") s.notify = (v == "1");
     else if (k == "cerrar_a_bandeja") s.close_to_tray = (v == "1");
     else if (k == "empezar_oculto") s.start_hidden = (v == "1");
+    else if (k == "descargar_todo") s.descargar_todo = (v == "1");
   }
   if (s.check_minutes < 1) s.check_minutes = 3;
   return s;
@@ -160,6 +161,7 @@ void save_settings(const Settings& s) {
   f << "avisos=" << (s.notify ? 1 : 0) << "\n";
   f << "cerrar_a_bandeja=" << (s.close_to_tray ? 1 : 0) << "\n";
   f << "empezar_oculto=" << (s.start_hidden ? 1 : 0) << "\n";
+  f << "descargar_todo=" << (s.descargar_todo ? 1 : 0) << "\n";
 }
 
 std::vector<ScheduledMail> load_outbox() {

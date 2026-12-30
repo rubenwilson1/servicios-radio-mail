@@ -18,6 +18,7 @@
 #include <wx/webrequest.h>
 #include <wx/uri.h>
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <condition_variable>
@@ -238,13 +239,15 @@ void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r,
         aviso->kind = JOB_PROGRESS;
         aviso->account = idx;
         aviso->ok = true;
-        aviso->total = exists;
+        aviso->total = total_pedido;
         aviso->new_count = hechos;
-        aviso->folder = wxString::Format(wxT("%s: %d de %d"), j.folder, hechos, total_pedido);
+        aviso->folder = j.folder;
         avisar(aviso);
       });
       a.imap->set_cancel_flag(nullptr);
       if (!bajado) { r.error = W2(err); drop_conn(a); return; }
+      // El mensaje mas nuevo, arriba: al abrir la carpeta se empieza por lo ultimo.
+      std::reverse(r.heads.begin(), r.heads.end());
       r.total = exists;
       r.folder = j.folder;
       r.ok = true;
@@ -276,6 +279,8 @@ void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r,
       a.cfg.last_uid = max_uid;
       r.new_count = nuevos;
       r.new_mail = nuevos > 0;
+      r.heads = heads;
+      r.folder = wxT("INBOX");
       r.ok = true;
       return;
     }
@@ -354,7 +359,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.20-dev";
+const char* kAppVersion = "0.1.21-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -423,6 +428,7 @@ enum {
   ID_CARGAR_MAS,
   ID_CARGAR_TODO,
   ID_CANCELAR_DESCARGA,
+  ID_DESCARGAR_TODO,
   ID_ATAJOS,
   ID_ACERCA,
   ID_TRAY_ABRIR,
@@ -472,6 +478,7 @@ class MainFrame : public wxFrame {
   void OpenFolder(size_t idx, const wxString& folder);
   void LoadMore();
   void LoadAll();
+  void ToggleDescargarTodo();
   void OpenSelectedMessage();
   void Reply(bool forward);
   void DeleteSelected();
@@ -493,7 +500,7 @@ class MainFrame : public wxFrame {
   std::vector<std::unique_ptr<AccountWorker>> accounts_;
   win::Settings settings_;
   int unread_ = 0;
-  int want_ = 100;  // cuantos mensajes se piden; sube con «Cargar más»
+  int want_ = 100;  // cuantos mensajes se piden; 0 = todos los de la carpeta
   int last_total_ = 0;  // mensajes que dijo el servidor en la ultima consulta
   int cur_account_ = -1;
   bool salir_de_verdad_ = false;  // Ctrl+Alt+F4: cerrar sin quedarse en la bandeja
@@ -1139,6 +1146,10 @@ void MainFrame::BuildMenus() {
   ver->Append(ID_CARGAR_MAS, wxT("Cargar mensajes anteriores\tCtrl+M"));
   ver->Append(ID_CARGAR_TODO, wxT("Cargar todos los mensajes de la carpeta\tCtrl+F5"));
   ver->Append(ID_CANCELAR_DESCARGA, wxT("Cancelar la descarga de mensajes"));
+  ver->AppendSeparator();
+  ver->AppendCheckItem(ID_DESCARGAR_TODO,
+                       wxT("Descargar todos los mensajes al abrir una carpeta"));
+  ver->Check(ID_DESCARGAR_TODO, settings_.descargar_todo);
   bar->Append(ver, wxT("&Ver"));
 
   wxMenu* mensajes = new wxMenu();
@@ -1199,6 +1210,7 @@ void MainFrame::BuildMenus() {
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { list_->SetFocus(); }, ID_PANEL_MENSAJES);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { LoadMore(); }, ID_CARGAR_MAS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { LoadAll(); }, ID_CARGAR_TODO);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { ToggleDescargarTodo(); }, ID_DESCARGAR_TODO);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     if (cur_account_ < 0) return;
     accounts_[(size_t)cur_account_]->cancelar = true;
@@ -1386,7 +1398,19 @@ void MainFrame::OpenFolder(size_t idx, const wxString& folder) {
   accounts_[idx]->open_folder = folder;
   accounts_[idx]->messages.clear();
   list_->SetSource(nullptr);
-  want_ = 100;
+  // Por defecto se bajan todos los mensajes de la carpeta, sin tener que pulsar
+  // Ctrl+F5. Se puede cambiar en Ver.
+  want_ = settings_.descargar_todo ? 0 : 100;
+  {
+    // Si va cambiando de carpeta con las flechas, no se acumulan descargas:
+    // solo cuenta la ultima carpeta elegida.
+    AccountWorker& a = *accounts_[idx];
+    std::lock_guard<std::mutex> lk(a.mu);
+    a.jobs.erase(std::remove_if(a.jobs.begin(), a.jobs.end(),
+                                [](const Job& j) { return j.kind == JOB_HEADERS; }),
+                 a.jobs.end());
+    a.cancelar = true;
+  }
   Job trabajo;
   trabajo.kind = JOB_HEADERS;
   trabajo.folder = folder;
@@ -1395,11 +1419,27 @@ void MainFrame::OpenFolder(size_t idx, const wxString& folder) {
   Say(wxString::Format(wxT("Abriendo %s..."), folder.c_str()));
 }
 
+void MainFrame::ToggleDescargarTodo() {
+  settings_.descargar_todo = !settings_.descargar_todo;
+  win::save_settings(settings_);
+  if (wxMenuBar* bar = GetMenuBar()) {
+    if (wxMenu* ver = bar->GetMenu(2)) ver->Check(ID_DESCARGAR_TODO, settings_.descargar_todo);
+  }
+  if (settings_.descargar_todo)
+    Say(wxT("Al abrir una carpeta se bajarán todos los mensajes"));
+  else
+    Say(wxT("Al abrir una carpeta se bajarán solo los cien últimos. Ctrl+F5 carga todos"));
+}
+
 void MainFrame::LoadMore() {
   if (cur_account_ < 0) return;
   AccountWorker& a = *accounts_[(size_t)cur_account_];
   if (a.open_folder.IsEmpty()) {
     Say(wxT("Abre antes una carpeta"));
+    return;
+  }
+  if (want_ <= 0) {
+    Say(wxT("Ya están todos los mensajes de la carpeta"));
     return;
   }
   want_ += 300;
@@ -1418,8 +1458,7 @@ void MainFrame::LoadAll() {
     Say(wxT("Abre antes una carpeta"));
     return;
   }
-  if (last_total_ > 0) want_ = last_total_ + 1;
-  else want_ += 1000;
+  want_ = 0;  // todos
   Job trabajo;
   trabajo.kind = JOB_HEADERS;
   trabajo.folder = a.open_folder;
@@ -1707,8 +1746,9 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
       PopulateTree();
       break;
     case JOB_PROGRESS:
+      if (r->folder != a.open_folder) break;  // ya se ha cambiado de carpeta
       if (r->new_count > 0)
-        Say(wxString::Format(wxT("Descargando: %s"), r->folder.c_str()));
+        Say(wxString::Format(wxT("Descargando %s: %d de %d"), r->folder.c_str(), r->new_count, r->total));
       else
         Say(wxString::Format(wxT("Descargando %d mensajes de %s. Ver, Cancelar la descarga, para parar."),
                              r->total, r->folder.c_str()));
@@ -1721,6 +1761,7 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
           Say(wxT("No se pudo leer la carpeta: ") + r->error);
         break;
       }
+      if (r->folder != a.open_folder) break;  // respuesta de una carpeta que ya no se ve
       a.messages = r->heads;
       a.open_folder = r->folder;
       list_->SetSource(&a.messages);
@@ -1757,8 +1798,17 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
         UpdateTrayTip();
         SaveAccounts();
         Say(wxString::Format(wxT("%d mensajes nuevos en %s"), r->new_count, W2(a.cfg.email).c_str()));
-        if (!a.open_folder.IsEmpty() && (int)r->account == cur_account_)
+        if (!a.open_folder.IsEmpty() && (int)r->account == cur_account_ &&
+            a.open_folder == r->folder && !r->heads.empty()) {
+          // Se ponen arriba los nuevos y no se vuelve a bajar la carpeta entera.
+          std::vector<ImapHeaderInfo> nuevos = r->heads;
+          std::sort(nuevos.begin(), nuevos.end(),
+                    [](const ImapHeaderInfo& x, const ImapHeaderInfo& y) { return x.uid > y.uid; });
+          a.messages.insert(a.messages.begin(), nuevos.begin(), nuevos.end());
+          list_->SetSource(&a.messages);
+        } else if (!a.open_folder.IsEmpty() && (int)r->account == cur_account_) {
           OpenFolder(r->account, a.open_folder);
+        }
       }
       break;
     case JOB_DELETE:

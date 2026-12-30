@@ -33,6 +33,7 @@ struct Settings {
   bool notify = true;
   bool close_to_tray = true;
   bool start_hidden = false;
+  bool descargar_todo = true;  // al abrir una carpeta, bajar todos los mensajes
 };
 
 struct ScheduledMail {

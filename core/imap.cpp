@@ -316,7 +316,8 @@ bool ImapClient::fetch_headers(unsigned first_uid, unsigned last_uid, std::vecto
 bool ImapClient::fetch_recent(int total, int want, std::vector<ImapHeaderInfo>& out, std::string& err,
                               const std::function<void(int, int)>& avance) {
   if (total <= 0) return true;
-  int start = total - want + 1;
+  // want <= 0 quiere decir «todos los mensajes de la carpeta».
+  int start = (want <= 0 || want > total) ? 1 : total - want + 1;
   if (start < 1) start = 1;
   const int tanda = 300;  // se pide por tandas para poder ir avisando
   int pedidos = 0;
