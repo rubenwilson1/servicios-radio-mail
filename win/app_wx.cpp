@@ -303,6 +303,7 @@ class MainFrame : public wxFrame {
 
   void Enqueue(size_t account, Job job);
   void Say(const wxString& text);
+  void Notify(const wxString& text);
   void UpdateTrayTip();
   void Compose(const wxString& to, const wxString& subject, const wxString& body, bool ask_schedule);
   void SaveAccounts();
@@ -575,20 +576,20 @@ void ComposeDialog::OnSchedule(wxCommandEvent&) {
   wxString date = wxGetTextFromUser(wxT("¿Qué día lo envío? (día/mes/año, por ejemplo 30/12/2026)"),
                                     wxT("Programar el envío"), wxEmptyString, this);
   if (date.IsEmpty()) return;
-  wxString time = wxGetTextFromUser(wxT("¿A qué hora? (hh:mm, por ejemplo 07:30)"), wxT("Programar el envío"),
-                                    wxEmptyString, this);
-  if (time.IsEmpty()) return;
+  wxString hora_texto = wxGetTextFromUser(wxT("¿A qué hora? (hh:mm, por ejemplo 07:30)"),
+                                          wxT("Programar el envío"), wxEmptyString, this);
+  if (hora_texto.IsEmpty()) return;
   long dd = 0, mm = 0, yy = 0, hh = 0, mi = 0;
   if (date.Find(wxT('/')) == wxNOT_FOUND || wxSscanf(date, wxT("%ld/%ld/%ld"), &dd, &mm, &yy) != 3) {
     wxMessageBox(wxT("La fecha debe ser día/mes/año."), wxT("Programar el envío"), wxOK | wxICON_INFORMATION, this);
     return;
   }
-  if (wxSscanf(time, wxT("%ld:%ld"), &hh, &mi) != 2) {
+  if (wxSscanf(hora_texto, wxT("%ld:%ld"), &hh, &mi) != 2) {
     wxMessageBox(wxT("La hora debe ser hh:mm."), wxT("Programar el envío"), wxOK | wxICON_INFORMATION, this);
     return;
   }
   wxDateTime when((wxDateTime::wxDateTime_t)dd, (wxDateTime::Month)(mm - 1), (int)yy, (int)hh, (int)mi);
-  if (!when.IsValid() || when.GetTicks() <= time(nullptr)) {
+  if (!when.IsValid() || when.GetTicks() <= ::time(nullptr)) {
     wxMessageBox(wxT("Esa fecha u hora no vale o ya ha pasado."), wxT("Programar el envío"),
                  wxOK | wxICON_INFORMATION, this);
     return;
@@ -1022,9 +1023,9 @@ void MainFrame::Compose(const wxString& to, const wxString& subject, const wxStr
   m.cc = U8(dlg.Cc());
   m.subject = U8(dlg.Subject());
   m.body = U8(dlg.Body());
-  m.message_id = SelectedMessageId();
-  m.in_reply_to = m.message_id;
-  m.references = m.message_id;
+  const std::string previous_id = SelectedMessageId();
+  m.in_reply_to = previous_id;
+  m.references = previous_id;
   for (const auto& f : dlg.Files()) {
     OutgoingAttachment att;
     att.filename = U8(wxFileName(f).GetFullName());
