@@ -31,6 +31,7 @@
 #include "../core/mime.h"
 #include "../core/smtp.h"
 #include "../core/util.h"
+#include "anuncio.h"
 #include "config.h"
 #include "oauth_flow.h"
 #include "transport_schannel.h"
@@ -259,7 +260,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.15-dev";
+const char* kAppVersion = "0.1.16-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -1127,7 +1128,9 @@ void MainFrame::Say(const wxString& text) {
 }
 
 void MainFrame::Notify(const wxString& text) {
-  if (tray_ && tray_->avisos) tray_->ShowBalloon(wxT("Servicios de Radio Mail"), text, 3000);
+  // Nada de globos, avisos de Windows ni sonidos: se lo decimos al lector de
+  // pantalla, que es quien tiene que oirlo.
+  win::anunciar((HWND)GetHWND(), text.ToStdWstring());
 }
 
 void MainFrame::UpdateTrayTip() {
