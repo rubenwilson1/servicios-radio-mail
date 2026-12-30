@@ -697,6 +697,7 @@ AccountsDialog::AccountsDialog(MainFrame* frame, const std::vector<std::unique_p
   for (const auto& a : accounts) {
     wxString label = W2(a->cfg.name.empty() ? a->cfg.email : a->cfg.name);
     label << wxT("  (") << W2(a->cfg.email) << wxT(")  ") << W2(a->cfg.imap_host);
+    if (a->clave_mala) label << wxT("  - contraseña rechazada");
     items.Add(label);
   }
   list_ = new wxListBox(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, items, wxLB_SINGLE);
