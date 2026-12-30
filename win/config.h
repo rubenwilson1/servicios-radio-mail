@@ -20,6 +20,10 @@ struct AccountConfig {
   bool smtp_starttls = false;
   bool enabled = true;
   unsigned last_uid = 0;  // newest message already announced
+  // Gmail con OAuth: en vez de contraseña de aplicación se guarda un token de
+  // renovación (cifrado en disco con DPAPI) y se piden tokens de acceso.
+  bool oauth = false;
+  std::string refresh_token;  // in memory only; saved protected
 };
 
 struct Settings {

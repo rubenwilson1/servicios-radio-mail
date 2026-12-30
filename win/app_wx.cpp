@@ -18,7 +18,9 @@
 #include <wx/webrequest.h>
 #include <wx/uri.h>
 
+#include <atomic>
 #include <condition_variable>
+#include <ctime>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -30,6 +32,7 @@
 #include "../core/smtp.h"
 #include "../core/util.h"
 #include "config.h"
+#include "oauth_flow.h"
 #include "transport_schannel.h"
 
 using namespace src;
@@ -74,7 +77,26 @@ struct AccountWorker {
   std::condition_variable cv;
   std::deque<Job> jobs;
   bool stop = false;
+  // OAuth: token de acceso en memoria y su caducidad (segundos unix).
+  std::string access_token;
+  long token_expires_at = 0;
 };
+
+// Pide un token de acceso para la cuenta, renovándolo si hace falta.
+bool ensure_access_token(AccountWorker& a, std::string& err) {
+  long long ahora = (long long)::time(nullptr);
+  if (!a.access_token.empty() && a.token_expires_at > ahora + 60) return true;
+  if (a.cfg.refresh_token.empty()) {
+    err = "La cuenta no tiene permiso de Google guardado. Edita la cuenta y pulsa «Autorizar con Google».";
+    return false;
+  }
+  std::string token;
+  long expires = 0;
+  if (!win::google_refresh(a.cfg.refresh_token, token, expires, err)) return false;
+  a.access_token = token;
+  a.token_expires_at = (long)(ahora + (expires > 0 ? expires : 3000));
+  return true;
+}
 
 wxString W2(const std::string& s) { return wxString::FromUTF8(s.c_str()); }
 std::string U8(const wxString& s) { return std::string(s.utf8_str()); }
@@ -87,7 +109,20 @@ bool ensure_conn(AccountWorker& a, std::string& err) {
     return false;
   }
   a.imap.reset(new ImapClient(a.tr.get()));
-  if (!a.imap->start(err) || !a.imap->login(a.cfg.user, a.cfg.password, err)) {
+  bool autenticado = false;
+  if (!a.imap->start(err)) {
+    a.imap.reset();
+    a.tr.reset();
+    return false;
+  }
+  if (a.cfg.oauth) {
+    std::string terr;
+    if (ensure_access_token(a, terr)) autenticado = a.imap->authenticate_xoauth2(a.cfg.user, a.access_token, err);
+    else err = terr;
+  } else {
+    autenticado = a.imap->login(a.cfg.user, a.cfg.password, err);
+  }
+  if (!autenticado) {
     a.imap.reset();
     a.tr.reset();
     return false;
@@ -167,7 +202,14 @@ void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r) {
       if (!a.cfg.smtp_ssl && a.cfg.smtp_starttls && smtp.supports("STARTTLS")) {
         if (!smtp.start_tls(a.cfg.smtp_host, e2)) { r.error = W2(e2); return; }
       }
-      if (!smtp.auth(a.cfg.user, a.cfg.password, e2)) { r.error = W2(e2); return; }
+      if (a.cfg.oauth) {
+        std::string terr;
+        if (!ensure_access_token(a, terr)) { r.error = W2(terr); return; }
+        if (!smtp.auth_xoauth2(a.cfg.user, a.access_token, e2)) { r.error = W2(e2); return; }
+      } else if (!smtp.auth(a.cfg.user, a.cfg.password, e2)) {
+        r.error = W2(e2);
+        return;
+      }
       OutgoingMessage& m = *j.mail;
       std::vector<std::string> rcpts;
       std::string all = m.to + "," + m.cc;
@@ -214,7 +256,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.3-dev";
+const char* kAppVersion = "0.1.4-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -369,12 +411,26 @@ wxMenu* MailTray::CreatePopupMenu() {
 class AccountDialog : public wxDialog {
  public:
   explicit AccountDialog(wxWindow* parent, const win::AccountConfig* existing = nullptr);
+  ~AccountDialog() override;
   win::AccountConfig result() const { return cfg_; }
   bool saved = false;
 
  private:
   void OnEmailChanged(wxFocusEvent&);
   void OnSave(wxCommandEvent&);
+  void OnAuthorize(wxCommandEvent&);
+  void OnAuthTimer(wxTimerEvent&);
+  void RefreshOauthState();
+
+  wxCheckBox* oauth_ = nullptr;
+  wxButton* auth_btn_ = nullptr;
+  wxStaticText* auth_state_ = nullptr;
+  wxTimer auth_timer_{this, 4711};
+  std::thread auth_thread_;
+  // El hilo de autorización no toca el diálogo: escribe en estos datos
+  // compartidos, así que puede seguir vivo aunque el diálogo se cierre.
+  std::shared_ptr<win::GoogleAuthResult> auth_result_ = std::make_shared<win::GoogleAuthResult>();
+  std::shared_ptr<std::atomic<bool>> auth_done_ = std::make_shared<std::atomic<bool>>(false);
 
   wxTextCtrl* name_ = nullptr;
   wxTextCtrl* email_ = nullptr;
@@ -442,6 +498,14 @@ AccountDialog::AccountDialog(wxWindow* parent, const win::AccountConfig* existin
   pass_help->Bind(wxEVT_BUTTON, [](wxCommandEvent&) {
     wxLaunchDefaultBrowser(wxT("https://myaccount.google.com/apppasswords"));
   });
+
+  oauth_ = new wxCheckBox(this, wxID_ANY,
+                          wxT("Gmail con el inicio de sesión de Google (recomendado, sin contraseña de aplicación)"));
+  v->Add(oauth_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+  auth_btn_ = new wxButton(this, wxID_ANY, wxT("Autorizar con Google ahora..."));
+  v->Add(auth_btn_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+  auth_state_ = new wxStaticText(this, wxID_ANY, wxT("Sin autorizar."));
+  v->Add(auth_state_, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 12);
   v->Add(CreateStdDialogButtonSizer(wxOK | wxCANCEL), 0, wxEXPAND | wxALL, 12);
 
   SetSizerAndFit(v);
@@ -458,9 +522,76 @@ AccountDialog::AccountDialog(wxWindow* parent, const win::AccountConfig* existin
     smtp_port_->SetValue(wxString::Format(wxT("%d"), cfg_.smtp_port));
     smtp_ssl_->SetValue(cfg_.smtp_ssl);
     smtp_tls_->SetValue(cfg_.smtp_starttls);
+    oauth_->SetValue(cfg_.oauth);
   }
   email_->Bind(wxEVT_KILL_FOCUS, &AccountDialog::OnEmailChanged, this);
   Bind(wxEVT_BUTTON, &AccountDialog::OnSave, this, wxID_OK);
+  auth_btn_->Bind(wxEVT_BUTTON, &AccountDialog::OnAuthorize, this);
+  Bind(wxEVT_TIMER, &AccountDialog::OnAuthTimer, this, auth_timer_.GetId());
+  oauth_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { RefreshOauthState(); });
+  RefreshOauthState();
+}
+
+void AccountDialog::RefreshOauthState() {
+  bool activo = oauth_->GetValue();
+  auth_btn_->Enable(activo);
+  pass_->Enable(!activo);
+  if (!activo) {
+    auth_state_->SetLabel(wxT("Sin autorizar. Se usará la contraseña de aplicación."));
+  } else if (!cfg_.refresh_token.empty()) {
+    auth_state_->SetLabel(wxT("Permiso de Google guardado para esta cuenta."));
+  } else {
+    auth_state_->SetLabel(wxT("Falta autorizar: pulsa «Autorizar con Google ahora»."));
+  }
+  Layout();
+  Fit();
+}
+
+void AccountDialog::OnAuthorize(wxCommandEvent&) {
+  if (auth_thread_.joinable()) return;
+  wxString correo = email_->GetValue().Trim().Trim(false);
+  auth_btn_->Enable(false);
+  auth_state_->SetLabel(wxT("Esperando al navegador. Elige la cuenta y acepta el permiso."));
+  Layout();
+  std::shared_ptr<win::GoogleAuthResult> resultado = std::make_shared<win::GoogleAuthResult>();
+  std::shared_ptr<std::atomic<bool>> hecho = std::make_shared<std::atomic<bool>>(false);
+  auth_result_ = resultado;
+  auth_done_ = hecho;
+  std::string sugerido = U8(correo);
+  if (auth_thread_.joinable()) auth_thread_.join();
+  auth_thread_ = std::thread([resultado, hecho, sugerido]() {
+    *resultado = win::google_authorize(sugerido);
+    *hecho = true;
+  });
+  auth_timer_.Start(400);
+}
+
+AccountDialog::~AccountDialog() {
+  auth_timer_.Stop();
+  // Si la autorización sigue en marcha, el hilo termina solo: no toca el diálogo.
+  if (auth_thread_.joinable()) auth_thread_.detach();
+}
+
+void AccountDialog::OnAuthTimer(wxTimerEvent&) {
+  if (!auth_done_ || !(*auth_done_)) return;
+  auth_timer_.Stop();
+  if (auth_thread_.joinable()) auth_thread_.join();
+  const win::GoogleAuthResult& r = *auth_result_;
+  if (r.ok) {
+    cfg_.oauth = true;
+    cfg_.refresh_token = r.refresh_token;
+    oauth_->SetValue(true);
+    auth_state_->SetLabel(wxT("Autorizado. El permiso queda guardado y se renueva solo."));
+    wxMessageBox(wxT("La cuenta ya está autorizada."), wxT("Servicios de Radio Mail"),
+                 wxOK | wxICON_INFORMATION, this);
+  } else {
+    wxString aviso = wxString(wxT("No se pudo autorizar la cuenta.\n\n")) + W2(r.error);
+    auth_state_->SetLabel(wxString(wxT("No se pudo autorizar: ")) + W2(r.error));
+    wxMessageBox(aviso, wxT("Servicios de Radio Mail"), wxOK | wxICON_WARNING, this);
+  }
+  auth_btn_->Enable(true);
+  Layout();
+  Fit();
 }
 
 void AccountDialog::OnEmailChanged(wxFocusEvent& e) {
@@ -490,6 +621,13 @@ void AccountDialog::OnSave(wxCommandEvent&) {
                  wxOK | wxICON_INFORMATION, this);
     return;
   }
+  if (oauth_->GetValue() && cfg_.refresh_token.empty()) {
+    wxMessageBox(wxT("Marca «Gmail con el inicio de sesión de Google» pero todavía no has autorizado.\n"
+                     "Pulsa «Autorizar con Google ahora» o desmarca esa casilla para usar una contraseña de aplicación."),
+                 wxT("Servicios de Radio Mail"), wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  cfg_.oauth = oauth_->GetValue();
   cfg_.name = U8(name_->GetValue());
   cfg_.email = U8(email);
   cfg_.user = U8(user_->GetValue().Trim().IsEmpty() ? email : user_->GetValue());
@@ -1271,6 +1409,8 @@ void MainFrame::UpdateAccount(size_t idx, const win::AccountConfig& cfg) {
   AccountWorker& a = *accounts_[idx];
   // Se cierra la conexión abierta para que la próxima vez entre con los datos nuevos.
   drop_conn(a);
+  a.access_token.clear();
+  a.token_expires_at = 0;
   a.cfg = cfg;
   a.folders.clear();
   a.folders_loaded = false;
