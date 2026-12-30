@@ -259,7 +259,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.14-dev";
+const char* kAppVersion = "0.1.15-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -1019,7 +1019,7 @@ void MainFrame::BuildMenus() {
   ver->Append(ID_PANEL_MENSAJES, wxT("Ir a los mensajes"));
   ver->AppendSeparator();
   ver->Append(ID_CARGAR_MAS, wxT("Cargar mensajes anteriores\tCtrl+M"));
-  ver->Append(ID_CARGAR_TODO, wxT("Cargar todos los mensajes de la carpeta"));
+  ver->Append(ID_CARGAR_TODO, wxT("Cargar todos los mensajes de la carpeta\tCtrl+F5"));
   bar->Append(ver, wxT("&Ver"));
 
   wxMenu* mensajes = new wxMenu();
@@ -1084,6 +1084,7 @@ void MainFrame::BuildMenus() {
     wxMessageBox(
         wxT("F5: actualizar la lista de correos del servidor\n"
             "Ctrl+M: cargar los mensajes anteriores de la carpeta\n"
+            "Ctrl+F5: cargar todos los mensajes de la carpeta\n"
             "Ctrl+N: mensaje nuevo\n"
             "Ctrl+Mayús+N: programar un envío\n"
             "Ctrl+R: responder\n"
@@ -1103,7 +1104,7 @@ void MainFrame::BuildMenus() {
     wxMessageBox(texto, wxT("Acerca de"), wxOK | wxICON_INFORMATION, this);
   }, ID_ACERCA);
 
-  wxAcceleratorEntry entries[10];
+  wxAcceleratorEntry entries[11];
   entries[0].Set(wxACCEL_NORMAL, WXK_F5, ID_COMPROBAR);
   entries[1].Set(wxACCEL_CTRL, 'N', ID_NUEVO);
   entries[2].Set(wxACCEL_CTRL | wxACCEL_SHIFT, 'N', ID_PROGRAMAR);
@@ -1115,7 +1116,8 @@ void MainFrame::BuildMenus() {
   // Ctrl+Alt+F4 cierra de verdad, sin pasar por la bandeja.
   entries[8].Set(wxACCEL_CTRL | wxACCEL_ALT, WXK_F4, ID_SALIR);
   entries[9].Set(wxACCEL_CTRL, 'M', ID_CARGAR_MAS);
-  wxAcceleratorTable accel(10, entries);
+  entries[10].Set(wxACCEL_CTRL, WXK_F5, ID_CARGAR_TODO);
+  wxAcceleratorTable accel(11, entries);
   SetAcceleratorTable(accel);
 }
 
