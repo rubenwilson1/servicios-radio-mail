@@ -1,7 +1,8 @@
 #include "anuncio.h"
 
-#include <uiautomationcoreapi.h>
 #include <oleauto.h>
+#include <uiautomationcore.h>
+#include <uiautomationcoreapi.h>
 
 #pragma comment(lib, "uiautomationcore.lib")
 #pragma comment(lib, "oleaut32.lib")
