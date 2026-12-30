@@ -296,6 +296,18 @@ bool SchannelTransport::handshake(const std::string& host, std::string& err) {
           tls_info_ = buf;
           tls_log(std::string("negociado: ") + buf);
         }
+        SecPkgContext_StreamSizes medidas;
+        memset(&medidas, 0, sizeof medidas);
+        if (QueryContextAttributesA(ctx, SECPKG_ATTR_STREAM_SIZES, &medidas) == SEC_E_OK) {
+          sz_header_ = medidas.cbHeader;
+          sz_trailer_ = medidas.cbTrailer;
+          if (medidas.cbMaximumMessage > 0) sz_max_ = medidas.cbMaximumMessage;
+          have_sizes_ = true;
+          char l[160];
+          snprintf(l, sizeof l, "tamanos: cabecera %lu, cola %lu, maximo %lu",
+                   sz_header_, sz_trailer_, sz_max_);
+          tls_log(l);
+        }
         return verify_certificate(host, err);
       }
       if (ss == SEC_I_INCOMPLETE_CREDENTIALS) {
@@ -338,20 +350,23 @@ bool SchannelTransport::write_all(const std::string& data, std::string& err) {
   size_t off = 0;
   while (off < data.size()) {
     size_t chunk = data.size() - off;
+    if (have_sizes_ && chunk > (size_t)sz_max_) chunk = (size_t)sz_max_;
     if (chunk > 16384) chunk = 16384;
-    // Copia propia: EncryptMessage cifra EN EL SITIO, y no se le puede dar
-    // memoria de solo lectura ni la cadena original del que llama.
-    std::vector<char> claro(data.begin() + off, data.begin() + off + chunk);
+    // SChannel cifra en un unico bloque contiguo: cabecera + texto + cola.
+    // Se reserva el hueco de la cabecera y de la cola y se copia el texto en
+    // medio; los tres SecBuffer apuntan dentro de ese mismo bloque.
+    std::vector<char> bloque((size_t)sz_header_ + chunk + (size_t)sz_trailer_, 0);
+    if (chunk) memcpy(&bloque[(size_t)sz_header_], data.data() + off, chunk);
     SecBuffer bufs[4];
     bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
-    bufs[0].pvBuffer = nullptr;
-    bufs[0].cbBuffer = 0;
+    bufs[0].pvBuffer = &bloque[0];
+    bufs[0].cbBuffer = sz_header_;
     bufs[1].BufferType = SECBUFFER_DATA;
-    bufs[1].pvBuffer = claro.empty() ? nullptr : &claro[0];
-    bufs[1].cbBuffer = (unsigned long)claro.size();
+    bufs[1].pvBuffer = &bloque[(size_t)sz_header_];
+    bufs[1].cbBuffer = (unsigned long)chunk;
     bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
-    bufs[2].pvBuffer = nullptr;
-    bufs[2].cbBuffer = 0;
+    bufs[2].pvBuffer = &bloque[(size_t)sz_header_ + chunk];
+    bufs[2].cbBuffer = sz_trailer_;
     bufs[3].BufferType = SECBUFFER_EMPTY;
     bufs[3].pvBuffer = nullptr;
     bufs[3].cbBuffer = 0;
@@ -363,19 +378,19 @@ bool SchannelTransport::write_all(const std::string& data, std::string& err) {
     if (ss != SEC_E_OK) {
       err = win_error_text("No se pudo cifrar el envío", (DWORD)ss);
       if (!tls_info_.empty()) err += " [" + tls_info_ + "]";
-      {
-        char l[200];
-        snprintf(l, sizeof l, "EncryptMessage fallo 0x%lx con %lu bytes (bloque %lu). %s",
-                 (unsigned long)ss, (unsigned long)data.size(), (unsigned long)chunk, tls_info_.c_str());
-        tls_log(l);
-      }
+      char l[200];
+      snprintf(l, sizeof l, "EncryptMessage fallo 0x%lx con %lu bytes (bloque %lu, cabecera %lu, cola %lu). %s",
+               (unsigned long)ss, (unsigned long)data.size(), (unsigned long)chunk, sz_header_,
+               sz_trailer_, tls_info_.c_str());
+      tls_log(l);
       return false;
     }
+    std::string salida;
     for (int i = 0; i < 3; ++i) {
-      if (bufs[i].cbBuffer && bufs[i].pvBuffer) {
-        if (!send_all((SOCKET)sock_, (const char*)bufs[i].pvBuffer, bufs[i].cbBuffer, err)) return false;
-      }
+      if (bufs[i].cbBuffer && bufs[i].pvBuffer)
+        salida.append((const char*)bufs[i].pvBuffer, bufs[i].cbBuffer);
     }
+    if (!salida.empty() && !send_all((SOCKET)sock_, salida.data(), salida.size(), err)) return false;
     off += chunk;
   }
   return true;

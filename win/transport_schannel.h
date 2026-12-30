@@ -30,6 +30,11 @@ class SchannelTransport : public src::Transport {
   bool tls_ = false;
   bool closed_ = false;
   std::string tls_info_;  // version y cifrado negociados, para los avisos
+  // Tamanos que pide SChannel para cifrar (cabecera, cola y maximo por bloque).
+  bool have_sizes_ = false;
+  unsigned long sz_header_ = 0;
+  unsigned long sz_trailer_ = 0;
+  unsigned long sz_max_ = 16384;
   std::string raw_;    // encrypted bytes not yet consumed
   std::string plain_;  // decrypted bytes not yet delivered
 };

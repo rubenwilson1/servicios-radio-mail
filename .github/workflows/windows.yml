@@ -53,6 +53,9 @@ jobs:
       - name: Pruebas del motor (IMAP, SMTP, MIME)
         run: ctest --test-dir build -C Release --output-on-failure
 
+      - name: Prueba real de TLS contra Gmail
+        run: .\build\Release\prueba_tls_vivo.exe
+
       - name: Copiar las DLL que necesita el programa
         shell: pwsh
         run: |
