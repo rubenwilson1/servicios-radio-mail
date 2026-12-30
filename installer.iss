@@ -2,7 +2,7 @@
 ; Instala encima de la versión que haya, con icono en el escritorio y actualización silenciosa.
 [Setup]
 AppName=Servicios de Radio Mail
-AppVersion=0.1.5
+AppVersion=0.1.6
 LicenseFile=LICENCIA.txt
 AppPublisher=Servicios de Radio
 AppPublisherURL=https://serviciosderadio.com
@@ -44,8 +44,10 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM servicios_radio_correo.exe /F";
 
 [Code]
 { La app se cierra desde el propio instalador, sin pedir nada al usuario.
-  Se comprueba de dos formas: el mutex de la app (versiones nuevas) y, sobre todo,
-  si el .exe instalado se puede borrar (si esta en ejecucion, Windows lo impide). }
+  OJO: aqui no se puede usar {app} en InitializeSetup (Inno lo prohibe y el
+  instalador ni arranca). Por eso el cierre va en PrepareToInstall, que ya tiene
+  la carpeta de instalacion resuelta, y el primer intento solo usa el nombre del
+  proceso. }
 
 function AppCerrada(): Boolean;
 var
@@ -80,13 +82,6 @@ begin
     Sleep(500);
   end;
   Result := AppCerrada() and (not CheckForMutexes('ServiciosRadioMailMutex'));
-end;
-
-{ Se intenta cerrar antes de enseñar el asistente y otra vez justo antes de copiar. }
-function InitializeSetup(): Boolean;
-begin
-  MatarApp();
-  Result := True;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
