@@ -29,6 +29,7 @@ class SchannelTransport : public src::Transport {
   bool have_ctx_ = false;
   bool tls_ = false;
   bool closed_ = false;
+  std::string tls_info_;  // version y cifrado negociados, para los avisos
   std::string raw_;    // encrypted bytes not yet consumed
   std::string plain_;  // decrypted bytes not yet delivered
 };

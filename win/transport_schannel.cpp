@@ -238,6 +238,23 @@ bool SchannelTransport::handshake(const std::string& host, std::string& err) {
         ctx_ = ctx;
         tls_ = true;
         raw_.clear();
+        // Se apunta lo negociado: si algo falla despues, el aviso lo dice.
+        SecPkgContext_ConnectionInfo info;
+        memset(&info, 0, sizeof info);
+        if (QueryContextAttributesA(ctx, SECPKG_ATTR_CONNECTION_INFO, &info) == SEC_E_OK) {
+          char buf[96];
+          const char* nombre = "protocolo ?";
+          if (info.dwProtocol == SP_PROT_TLS1_2) nombre = "TLS 1.2";
+#ifdef SP_PROT_TLS1_3
+          else if (info.dwProtocol == SP_PROT_TLS1_3) nombre = "TLS 1.3";
+#endif
+          else if (info.dwProtocol == SP_PROT_TLS1_1) nombre = "TLS 1.1";
+          else if (info.dwProtocol == SP_PROT_TLS1) nombre = "TLS 1.0";
+          snprintf(buf, sizeof buf, "%s (0x%lx), cifrado 0x%lx de %lu bits", nombre,
+                   (unsigned long)info.dwProtocol, (unsigned long)info.aiCipher,
+                   (unsigned long)info.dwCipherStrength);
+          tls_info_ = buf;
+        }
         return verify_certificate(host, err);
       }
       if (ss == SEC_I_INCOMPLETE_CREDENTIALS) {
@@ -301,6 +318,7 @@ bool SchannelTransport::write_all(const std::string& data, std::string& err) {
     SECURITY_STATUS ss = EncryptMessage((PCtxtHandle)ctx_, 0, &desc, 0);
     if (ss != SEC_E_OK) {
       err = win_error_text("No se pudo cifrar el envío", (DWORD)ss);
+      if (!tls_info_.empty()) err += " [" + tls_info_ + "]";
       return false;
     }
     for (int i = 0; i < 3; ++i) {
@@ -342,6 +360,7 @@ bool SchannelTransport::decrypt_once(std::string& err) {
     }
     if (ss != SEC_E_OK && ss != SEC_I_RENEGOTIATE) {
       err = win_error_text("Error al descifrar", (DWORD)ss);
+      if (!tls_info_.empty()) err += " [" + tls_info_ + "]";
       return false;
     }
     unsigned long extra = 0;
