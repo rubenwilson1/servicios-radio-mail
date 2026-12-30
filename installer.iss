@@ -44,14 +44,14 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM servicios_radio_correo.exe /F";
 
 [Code]
 { La app se cierra desde el propio instalador, sin pedir nada al usuario.
-  OJO: aqui no se puede usar {app} en InitializeSetup (Inno lo prohibe y el
-  instalador ni arranca). Por eso el cierre va en PrepareToInstall, que ya tiene
-  la carpeta de instalacion resuelta, y el primer intento solo usa el nombre del
-  proceso. }
+  El cierre va en PrepareToInstall: ahi la carpeta de instalacion ya esta
+  resuelta. En InitializeSetup no se puede usar la constante de la carpeta de
+  destino, porque Inno no la ha resuelto todavia y el instalador ni arranca. }
 
 function AppCerrada(): Boolean;
 var
   ExePath: String;
+  TmpPath: String;
 begin
   ExePath := ExpandConstant('{app}\servicios_radio_correo.exe');
   if not FileExists(ExePath) then
@@ -59,9 +59,17 @@ begin
     Result := True;
     Exit;
   end;
-  { Si el archivo se puede borrar, nadie lo tiene abierto: la app esta cerrada.
-    El instalador lo vuelve a copiar despues. }
-  Result := DeleteFile(ExePath);
+  { Si el archivo se puede renombrar, nadie lo tiene abierto: la app esta
+    cerrada. Se renombra y se deja como estaba, sin tocar nada. }
+  TmpPath := ExePath + '.comprobando';
+  DeleteFile(TmpPath);
+  if RenameFile(ExePath, TmpPath) then
+  begin
+    RenameFile(TmpPath, ExePath);
+    Result := True;
+  end
+  else
+    Result := False;
 end;
 
 function MatarApp(): Boolean;
