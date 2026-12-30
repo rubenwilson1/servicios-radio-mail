@@ -1,0 +1,1194 @@
+// Servicios de Radio Mail: ventana wxWidgets.
+// Árbol de carpetas, lista de mensajes y lectura, en ese orden de recorrido para NVDA.
+// Un solo proceso: el motor de correo (core/) trabaja en hilos dentro de esta misma aplicación.
+#include <wx/wx.h>
+#include <wx/listctrl.h>
+#include <wx/treectrl.h>
+#include <wx/splitter.h>
+#include <wx/taskbar.h>
+#include <wx/filedlg.h>
+#include <wx/statline.h>
+#include <wx/filename.h>
+#include <wx/dirdlg.h>
+#include <wx/textdlg.h>
+#include <wx/utils.h>
+#include <wx/artprov.h>
+#include <wx/dcmemory.h>
+#include <wx/tokenzr.h>
+
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "../core/imap.h"
+#include "../core/mime.h"
+#include "../core/smtp.h"
+#include "../core/util.h"
+#include "config.h"
+#include "transport_schannel.h"
+
+using namespace src;
+
+namespace {
+
+enum JobKind { JOB_FOLDERS = 1, JOB_HEADERS, JOB_BODY, JOB_CHECK, JOB_DELETE, JOB_SEND };
+
+struct Job {
+  int kind = 0;
+  wxString folder;
+  unsigned uid = 0;
+  std::shared_ptr<OutgoingMessage> mail;
+};
+
+struct Result {
+  int kind = 0;
+  size_t account = 0;
+  bool ok = false;
+  wxString error;
+  wxString folder;
+  unsigned uid = 0;
+  std::vector<ImapFolder> folders;
+  std::vector<ImapHeaderInfo> heads;
+  std::string raw;
+  bool new_mail = false;
+  int new_count = 0;
+};
+
+struct AccountWorker {
+  win::AccountConfig cfg;
+  std::vector<ImapFolder> folders;
+  bool folders_loaded = false;
+  wxString open_folder;
+  std::vector<ImapHeaderInfo> messages;
+  std::vector<Attachment> attachments;
+  std::string last_raw;
+  std::unique_ptr<win::SchannelTransport> tr;
+  std::unique_ptr<ImapClient> imap;
+  std::thread th;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<Job> jobs;
+  bool stop = false;
+};
+
+wxString W2(const std::string& s) { return wxString::FromUTF8(s.c_str()); }
+std::string U8(const wxString& s) { return std::string(s.utf8_str()); }
+
+bool ensure_conn(AccountWorker& a, std::string& err) {
+  if (a.imap) return true;
+  a.tr.reset(new win::SchannelTransport());
+  if (!a.tr->open(a.cfg.imap_host, a.cfg.imap_port, a.cfg.imap_ssl, err)) {
+    a.tr.reset();
+    return false;
+  }
+  a.imap.reset(new ImapClient(a.tr.get()));
+  if (!a.imap->start(err) || !a.imap->login(a.cfg.user, a.cfg.password, err)) {
+    a.imap.reset();
+    a.tr.reset();
+    return false;
+  }
+  return true;
+}
+
+void drop_conn(AccountWorker& a) {
+  a.imap.reset();
+  a.tr.reset();
+}
+
+void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r) {
+  std::string err;
+  r.kind = j.kind;
+  r.account = idx;
+  switch (j.kind) {
+    case JOB_FOLDERS: {
+      if (!ensure_conn(a, err)) { r.error = W2(err); drop_conn(a); return; }
+      if (!a.imap->list_folders(r.folders, err)) { r.error = W2(err); drop_conn(a); return; }
+      r.ok = true;
+      return;
+    }
+    case JOB_HEADERS: {
+      if (!ensure_conn(a, err)) { r.error = W2(err); drop_conn(a); return; }
+      int exists = 0;
+      long uv = 0;
+      if (!a.imap->select_folder(U8(j.folder), exists, uv, err)) { r.error = W2(err); drop_conn(a); return; }
+      if (!a.imap->fetch_recent(exists, 100, r.heads, err)) { r.error = W2(err); drop_conn(a); return; }
+      r.folder = j.folder;
+      r.ok = true;
+      return;
+    }
+    case JOB_BODY: {
+      if (!ensure_conn(a, err)) { r.error = W2(err); drop_conn(a); return; }
+      if (!a.imap->fetch_body(j.uid, r.raw, err)) { r.error = W2(err); drop_conn(a); return; }
+      r.uid = j.uid;
+      r.ok = true;
+      std::string ignore;
+      a.imap->store_flags(j.uid, {"\\Seen"}, true, ignore);
+      return;
+    }
+    case JOB_CHECK: {
+      if (!ensure_conn(a, err)) { r.error = W2(err); drop_conn(a); return; }
+      int exists = 0;
+      long uv = 0;
+      if (!a.imap->select_folder("INBOX", exists, uv, err)) { r.error = W2(err); drop_conn(a); return; }
+      std::vector<ImapHeaderInfo> heads;
+      unsigned from = a.cfg.last_uid ? a.cfg.last_uid + 1 : 0;
+      if (!a.imap->fetch_headers(from, 0, heads, err)) { r.error = W2(err); drop_conn(a); return; }
+      unsigned max_uid = a.cfg.last_uid;
+      int nuevos = 0;
+      for (const auto& h : heads) {
+        if (h.uid > max_uid) max_uid = h.uid;
+        if (!a.cfg.last_uid || h.uid > a.cfg.last_uid) ++nuevos;
+      }
+      a.cfg.last_uid = max_uid;
+      r.new_count = nuevos;
+      r.new_mail = nuevos > 0;
+      r.ok = true;
+      return;
+    }
+    case JOB_DELETE: {
+      if (!ensure_conn(a, err)) { r.error = W2(err); drop_conn(a); return; }
+      if (!a.imap->store_flags(j.uid, {"\\Deleted"}, true, err)) { r.error = W2(err); drop_conn(a); return; }
+      if (!a.imap->expunge(err)) { r.error = W2(err); drop_conn(a); return; }
+      r.uid = j.uid;
+      r.ok = true;
+      return;
+    }
+    case JOB_SEND: {
+      win::SchannelTransport tr;
+      std::string e2;
+      if (!tr.open(a.cfg.smtp_host, a.cfg.smtp_port, a.cfg.smtp_ssl, e2)) { r.error = W2(e2); return; }
+      SmtpClient smtp(&tr);
+      if (!smtp.start(e2) || !smtp.ehlo(e2, e2)) { r.error = W2(e2); return; }
+      if (!a.cfg.smtp_ssl && a.cfg.smtp_starttls && smtp.supports("STARTTLS")) {
+        if (!smtp.start_tls(a.cfg.smtp_host, e2)) { r.error = W2(e2); return; }
+      }
+      if (!smtp.auth(a.cfg.user, a.cfg.password, e2)) { r.error = W2(e2); return; }
+      OutgoingMessage& m = *j.mail;
+      std::vector<std::string> rcpts;
+      std::string all = m.to + "," + m.cc;
+      for (const auto& part : split(all, ',')) {
+        std::string addr = trim(part);
+        size_t lt = addr.find('<'), gt = addr.find('>', lt == std::string::npos ? 0 : lt);
+        if (lt != std::string::npos && gt != std::string::npos) addr = addr.substr(lt + 1, gt - lt - 1);
+        if (addr.find('@') != std::string::npos) rcpts.push_back(addr);
+      }
+      if (rcpts.empty()) { r.error = wxT("No hay destinatario"); return; }
+      time_t now = time(nullptr);
+      char idbuf[160];
+      snprintf(idbuf, sizeof idbuf, "<%lld.%s@serviciosderadio.com>", (long long)now, a.cfg.email.c_str());
+      std::string built = build_message(m, format_rfc2822_date((long long)now), idbuf);
+      if (!smtp.send_mail(a.cfg.email, rcpts, built, e2)) { r.error = W2(e2); return; }
+      std::string ignore;
+      smtp.quit(ignore);
+      r.ok = true;
+      return;
+    }
+  }
+}
+
+wxString display_message(const Message& m) {
+  wxString out;
+  out << wxT("De: ") << W2(m.from) << wxT("\n");
+  out << wxT("Para: ") << W2(m.to) << wxT("\n");
+  if (!m.cc.empty()) out << wxT("CC: ") << W2(m.cc) << wxT("\n");
+  out << wxT("Fecha: ") << W2(m.date) << wxT("\n");
+  out << wxT("Asunto: ") << W2(m.subject) << wxT("\n");
+  if (!m.attachments.empty()) {
+    out << wxT("Adjuntos: ");
+    for (size_t i = 0; i < m.attachments.size(); ++i) {
+      if (i) out << wxT(", ");
+      out << W2(m.attachments[i].filename) << wxT(" (") << (int)(m.attachments[i].data.size() / 1024) << wxT(" KB)");
+    }
+    out << wxT("\n");
+  }
+  out << wxT("\n") << W2(m.body_text);
+  return out;
+}
+
+bool read_file(const wxString& path, std::string& out) {
+  FILE* f = wxFopen(path, wxT("rb"));
+  if (!f) return false;
+  char buf[8192];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+  fclose(f);
+  return true;
+}
+
+std::string mime_for(const wxString& path) {
+  wxString p = path.Lower();
+  if (p.EndsWith(wxT(".pdf"))) return "application/pdf";
+  if (p.EndsWith(wxT(".jpg")) || p.EndsWith(wxT(".jpeg"))) return "image/jpeg";
+  if (p.EndsWith(wxT(".png"))) return "image/png";
+  if (p.EndsWith(wxT(".txt"))) return "text/plain";
+  if (p.EndsWith(wxT(".mp3"))) return "audio/mpeg";
+  if (p.EndsWith(wxT(".wav"))) return "audio/wav";
+  if (p.EndsWith(wxT(".zip"))) return "application/zip";
+  if (p.EndsWith(wxT(".docx")))
+    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  return "application/octet-stream";
+}
+
+struct FolderData : public wxTreeItemData {
+  FolderData(size_t a, int f) : account(a), folder(f) {}
+  size_t account;
+  int folder;
+};
+
+wxIcon make_mail_icon() {
+  wxBitmap bmp(16, 16, 32);
+  wxMemoryDC dc(bmp);
+  dc.SetBackground(wxBrush(wxColour(20, 40, 80)));
+  dc.Clear();
+  dc.SetPen(*wxTRANSPARENT_PEN);
+  dc.SetBrush(wxBrush(wxColour(240, 170, 20)));
+  dc.DrawRectangle(1, 3, 14, 10);
+  dc.SetPen(wxPen(wxColour(20, 40, 80), 1));
+  dc.DrawLine(1, 3, 8, 8);
+  dc.DrawLine(14, 3, 8, 8);
+  dc.SelectObject(wxNullBitmap);
+  wxIcon icon;
+  icon.CopyFromBitmap(bmp);
+  return icon;
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------ identificadores
+enum {
+  ID_COMPROBAR = wxID_HIGHEST + 200,
+  ID_ANADIR_CUENTA,
+  ID_ACTUALIZAR,
+  ID_SALIR,
+  ID_NUEVO,
+  ID_RESPONDER,
+  ID_REENVIAR,
+  ID_PROGRAMAR,
+  ID_ELIMINAR,
+  ID_GUARDAR_ADJUNTOS,
+  ID_PANEL_CARPETAS,
+  ID_PANEL_MENSAJES,
+  ID_PANEL_LECTURA,
+  ID_ATAJOS,
+  ID_ACERCA,
+  ID_TRAY_ABRIR,
+  ID_TRAY_COMPROBAR,
+  ID_TRAY_AVISOS,
+  ID_TRAY_SALIR,
+};
+
+class MainFrame;
+
+// ------------------------------------------------------------------ bandeja del sistema
+class MailTray : public wxTaskBarIcon {
+ public:
+  explicit MailTray(MainFrame* frame) : frame_(frame) {}
+  wxMenu* CreatePopupMenu() override;
+  bool avisos = true;
+
+ private:
+  MainFrame* frame_;
+};
+
+// ------------------------------------------------------------------ ventana principal
+class MainFrame : public wxFrame {
+ public:
+  MainFrame();
+  ~MainFrame() override;
+
+  void Enqueue(size_t account, Job job);
+  void Say(const wxString& text);
+  void UpdateTrayTip();
+  void Compose(const wxString& to, const wxString& subject, const wxString& body, bool ask_schedule);
+  void SaveAccounts();
+  void AddAccountNow(const win::AccountConfig& cfg);
+  void CheckAll();
+
+ private:
+  void BuildMenus();
+  void StartWorker(size_t idx);
+  void WorkerLoop(size_t idx);
+  void OnResult(std::shared_ptr<Result> r);
+  void PopulateTree();
+  void OpenFolder(size_t idx, const wxString& folder);
+  void OpenSelectedMessage();
+  void Reply(bool forward);
+  void DeleteSelected();
+  void CheckOutbox();
+  void ShowAccountDialog();
+  wxString SelectedSender() const;
+  wxString SelectedSubject() const;
+  std::string SelectedMessageId() const;
+
+  wxTreeCtrl* tree_ = nullptr;
+  wxListCtrl* list_ = nullptr;
+  wxTextCtrl* read_ = nullptr;
+  wxSplitterWindow* split_main_ = nullptr;
+  wxSplitterWindow* split_right_ = nullptr;
+  MailTray* tray_ = nullptr;
+  wxTimer check_timer_;
+  wxTimer outbox_timer_;
+  std::vector<std::unique_ptr<AccountWorker>> accounts_;
+  win::Settings settings_;
+  int unread_ = 0;
+  int cur_account_ = -1;
+};
+
+wxMenu* MailTray::CreatePopupMenu() {
+  wxMenu* m = new wxMenu();
+  m->Append(ID_TRAY_ABRIR, wxT("Abrir Servicios de Radio Mail"));
+  m->Append(ID_TRAY_COMPROBAR, wxT("Comprobar correo ahora"));
+  m->AppendCheckItem(ID_TRAY_AVISOS, wxT("Avisar de correo nuevo"));
+  m->Check(ID_TRAY_AVISOS, avisos);
+  m->AppendSeparator();
+  m->Append(ID_TRAY_SALIR, wxT("Salir"));
+  return m;
+}
+
+// ------------------------------------------------------------------ diálogo de cuenta
+class AccountDialog : public wxDialog {
+ public:
+  explicit AccountDialog(wxWindow* parent);
+  win::AccountConfig result() const { return cfg_; }
+  bool saved = false;
+
+ private:
+  void OnEmailChanged(wxCommandEvent&);
+  void OnSave(wxCommandEvent&);
+
+  wxTextCtrl* name_ = nullptr;
+  wxTextCtrl* email_ = nullptr;
+  wxTextCtrl* user_ = nullptr;
+  wxTextCtrl* pass_ = nullptr;
+  wxTextCtrl* imap_host_ = nullptr;
+  wxTextCtrl* imap_port_ = nullptr;
+  wxCheckBox* imap_ssl_ = nullptr;
+  wxTextCtrl* smtp_host_ = nullptr;
+  wxTextCtrl* smtp_port_ = nullptr;
+  wxCheckBox* smtp_ssl_ = nullptr;
+  wxCheckBox* smtp_tls_ = nullptr;
+  win::AccountConfig cfg_;
+};
+
+AccountDialog::AccountDialog(wxWindow* parent) : wxDialog(parent, wxID_ANY, wxT("Añadir una cuenta de correo")) {
+  wxBoxSizer* v = new wxBoxSizer(wxVERTICAL);
+  wxFlexGridSizer* g = new wxFlexGridSizer(2, 8, 8);
+  g->AddGrowableCol(1);
+
+  auto row = [&](const wxString& label, wxTextCtrl*& ctrl, long style = 0) {
+    g->Add(new wxStaticText(this, wxID_ANY, label), 0, wxALIGN_CENTER_VERTICAL);
+    ctrl = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(320, -1), style);
+    g->Add(ctrl, 1, wxEXPAND);
+  };
+  row(wxT("Nombre de la cuenta:"), name_);
+  row(wxT("Correo:"), email_);
+  row(wxT("Usuario:"), user_);
+  row(wxT("Contraseña:"), pass_, wxTE_PASSWORD);
+
+  g->Add(new wxStaticText(this, wxID_ANY, wxT("Servidor de entrada (IMAP):")), 0, wxALIGN_CENTER_VERTICAL);
+  wxBoxSizer* imap_row = new wxBoxSizer(wxHORIZONTAL);
+  imap_host_ = new wxTextCtrl(this, wxID_ANY);
+  imap_port_ = new wxTextCtrl(this, wxID_ANY, wxT("993"), wxDefaultPosition, wxSize(70, -1));
+  imap_ssl_ = new wxCheckBox(this, wxID_ANY, wxT("SSL"));
+  imap_ssl_->SetValue(true);
+  imap_row->Add(imap_host_, 1, wxEXPAND | wxRIGHT, 6);
+  imap_row->Add(imap_port_, 0, wxRIGHT, 6);
+  imap_row->Add(imap_ssl_, 0, wxALIGN_CENTER_VERTICAL);
+  g->Add(imap_row, 1, wxEXPAND);
+
+  g->Add(new wxStaticText(this, wxID_ANY, wxT("Servidor de salida (SMTP):")), 0, wxALIGN_CENTER_VERTICAL);
+  wxBoxSizer* smtp_row = new wxBoxSizer(wxHORIZONTAL);
+  smtp_host_ = new wxTextCtrl(this, wxID_ANY);
+  smtp_port_ = new wxTextCtrl(this, wxID_ANY, wxT("465"), wxDefaultPosition, wxSize(70, -1));
+  smtp_ssl_ = new wxCheckBox(this, wxID_ANY, wxT("SSL"));
+  smtp_ssl_->SetValue(true);
+  smtp_row->Add(smtp_host_, 1, wxEXPAND | wxRIGHT, 6);
+  smtp_row->Add(smtp_port_, 0, wxRIGHT, 6);
+  smtp_row->Add(smtp_ssl_, 0, wxALIGN_CENTER_VERTICAL);
+  g->Add(smtp_row, 1, wxEXPAND);
+
+  v->Add(g, 1, wxEXPAND | wxALL, 12);
+  smtp_tls_ = new wxCheckBox(this, wxID_ANY, wxT("Usar STARTTLS si el servidor lo pide"));
+  v->Add(smtp_tls_, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
+  v->Add(CreateStdDialogButtonSizer(wxOK | wxCANCEL), 0, wxEXPAND | wxALL, 12);
+
+  SetSizerAndFit(v);
+  CentreOnParent();
+  email_->Bind(wxEVT_KILL_FOCUS, &AccountDialog::OnEmailChanged, this);
+  Bind(wxEVT_BUTTON, &AccountDialog::OnSave, this, wxID_OK);
+}
+
+void AccountDialog::OnEmailChanged(wxCommandEvent& e) {
+  e.Skip();
+  wxString email = email_->GetValue().Trim().Trim(false);
+  if (email.Find(wxT('@')) == wxNOT_FOUND) return;
+  win::AccountConfig c;
+  c.name = U8(name_->GetValue());
+  c.user = U8(user_->GetValue());
+  preset_for_email(U8(email), c);
+  imap_host_->SetValue(W2(c.imap_host));
+  imap_port_->SetValue(wxString::Format(wxT("%d"), c.imap_port));
+  imap_ssl_->SetValue(c.imap_ssl);
+  smtp_host_->SetValue(W2(c.smtp_host));
+  smtp_port_->SetValue(wxString::Format(wxT("%d"), c.smtp_port));
+  smtp_ssl_->SetValue(c.smtp_ssl);
+  smtp_tls_->SetValue(c.smtp_starttls);
+  if (user_->GetValue().Trim().IsEmpty()) user_->SetValue(email);
+  if (name_->GetValue().Trim().IsEmpty()) name_->SetValue(email);
+}
+
+void AccountDialog::OnSave(wxCommandEvent&) {
+  wxString email = email_->GetValue().Trim().Trim(false);
+  if (email.Find(wxT('@')) == wxNOT_FOUND || imap_host_->GetValue().Trim().IsEmpty() ||
+      smtp_host_->GetValue().Trim().IsEmpty()) {
+    wxMessageBox(wxT("Faltan el correo o los servidores."), wxT("Servicios de Radio Mail"),
+                 wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  cfg_.name = U8(name_->GetValue());
+  cfg_.email = U8(email);
+  cfg_.user = U8(user_->GetValue().Trim().IsEmpty() ? email : user_->GetValue());
+  cfg_.password = U8(pass_->GetValue());
+  cfg_.imap_host = U8(imap_host_->GetValue().Trim());
+  long port = 993;
+  imap_port_->GetValue().ToLong(&port);
+  cfg_.imap_port = (int)port;
+  cfg_.imap_ssl = imap_ssl_->GetValue();
+  cfg_.smtp_host = U8(smtp_host_->GetValue().Trim());
+  long sport = 465;
+  smtp_port_->GetValue().ToLong(&sport);
+  cfg_.smtp_port = (int)sport;
+  cfg_.smtp_ssl = smtp_ssl_->GetValue();
+  cfg_.smtp_starttls = smtp_tls_->GetValue();
+  saved = true;
+  EndModal(wxID_OK);
+}
+
+// ------------------------------------------------------------------ redacción
+class ComposeDialog : public wxDialog {
+ public:
+  ComposeDialog(MainFrame* parent, size_t account, const wxString& to, const wxString& subject,
+                const wxString& body);
+  bool scheduled = false;
+  long long schedule_at = 0;
+
+  wxString To() const { return to_->GetValue(); }
+  wxString Cc() const { return cc_->GetValue(); }
+  wxString Subject() const { return subject_->GetValue(); }
+  wxString Body() const { return body_->GetValue(); }
+  const std::vector<wxString>& Files() const { return files_; }
+
+ private:
+  void OnAttach(wxCommandEvent&);
+  void OnSend(wxCommandEvent&);
+  void OnSchedule(wxCommandEvent&);
+
+  wxTextCtrl* to_ = nullptr;
+  wxTextCtrl* cc_ = nullptr;
+  wxTextCtrl* subject_ = nullptr;
+  wxTextCtrl* body_ = nullptr;
+  wxStaticText* files_label_ = nullptr;
+  std::vector<wxString> files_;
+};
+
+ComposeDialog::ComposeDialog(MainFrame* parent, size_t account, const wxString& to, const wxString& subject,
+                             const wxString& body)
+    : wxDialog(parent, wxID_ANY, subject.IsEmpty() ? wxT("Mensaje nuevo") : subject,
+               wxDefaultPosition, wxSize(680, 540)) {
+  wxBoxSizer* v = new wxBoxSizer(wxVERTICAL);
+  wxFlexGridSizer* g = new wxFlexGridSizer(2, 6, 6);
+  g->AddGrowableCol(1);
+  g->Add(new wxStaticText(this, wxID_ANY, wxT("Para:")), 0, wxALIGN_CENTER_VERTICAL);
+  to_ = new wxTextCtrl(this, wxID_ANY, to);
+  g->Add(to_, 1, wxEXPAND);
+  g->Add(new wxStaticText(this, wxID_ANY, wxT("CC:")), 0, wxALIGN_CENTER_VERTICAL);
+  cc_ = new wxTextCtrl(this, wxID_ANY);
+  g->Add(cc_, 1, wxEXPAND);
+  g->Add(new wxStaticText(this, wxID_ANY, wxT("Asunto:")), 0, wxALIGN_CENTER_VERTICAL);
+  subject_ = new wxTextCtrl(this, wxID_ANY, subject);
+  g->Add(subject_, 1, wxEXPAND);
+  v->Add(g, 0, wxEXPAND | wxALL, 10);
+
+  body_ = new wxTextCtrl(this, wxID_ANY, body, wxDefaultPosition, wxDefaultSize,
+                         wxTE_MULTILINE | wxTE_RICH2);
+  v->Add(body_, 1, wxEXPAND | wxLEFT | wxRIGHT, 10);
+
+  wxBoxSizer* bottom = new wxBoxSizer(wxHORIZONTAL);
+  files_label_ = new wxStaticText(this, wxID_ANY, wxT("Sin adjuntos"));
+  bottom->Add(files_label_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  wxButton* attach = new wxButton(this, wxID_ANY, wxT("Adjuntar..."));
+  wxButton* send = new wxButton(this, wxID_ANY, wxT("Enviar"));
+  wxButton* prog = new wxButton(this, wxID_ANY, wxT("Programar envío"));
+  wxButton* cancel = new wxButton(this, wxID_CANCEL, wxT("Cancelar"));
+  bottom->Add(attach, 0, wxRIGHT, 6);
+  bottom->Add(prog, 0, wxRIGHT, 6);
+  bottom->Add(send, 0, wxRIGHT, 6);
+  bottom->Add(cancel, 0);
+  v->Add(bottom, 0, wxEXPAND | wxALL, 10);
+
+  SetSizer(v);
+  CentreOnParent();
+  attach->Bind(wxEVT_BUTTON, &ComposeDialog::OnAttach, this);
+  send->Bind(wxEVT_BUTTON, &ComposeDialog::OnSend, this);
+  prog->Bind(wxEVT_BUTTON, &ComposeDialog::OnSchedule, this);
+  (void)account;
+  to_->SetFocus();
+  if (!to.IsEmpty()) body_->SetFocus();
+}
+
+void ComposeDialog::OnAttach(wxCommandEvent&) {
+  wxFileDialog dlg(this, wxT("Adjuntar un archivo"), wxEmptyString, wxEmptyString, wxT("*.*"),
+                   wxFD_OPEN | wxFD_FILE_MUST_EXIST | wxFD_MULTIPLE);
+  if (dlg.ShowModal() != wxID_OK) return;
+  wxArrayString paths;
+  dlg.GetPaths(paths);
+  wxString label;
+  for (size_t i = 0; i < paths.GetCount(); ++i) {
+    files_.push_back(paths[i]);
+    if (!label.IsEmpty()) label << wxT(", ");
+    label << wxFileName(paths[i]).GetFullName();
+  }
+  if (!files_.empty()) files_label_->SetLabel(label);
+}
+
+void ComposeDialog::OnSend(wxCommandEvent&) {
+  if (to_->GetValue().Trim().IsEmpty()) {
+    wxMessageBox(wxT("Falta el destinatario."), wxT("Servicios de Radio Mail"), wxOK | wxICON_INFORMATION, this);
+    to_->SetFocus();
+    return;
+  }
+  scheduled = false;
+  EndModal(wxID_OK);
+}
+
+void ComposeDialog::OnSchedule(wxCommandEvent&) {
+  if (to_->GetValue().Trim().IsEmpty()) {
+    wxMessageBox(wxT("Falta el destinatario."), wxT("Servicios de Radio Mail"), wxOK | wxICON_INFORMATION, this);
+    to_->SetFocus();
+    return;
+  }
+  wxString date = wxGetTextFromUser(wxT("¿Qué día lo envío? (día/mes/año, por ejemplo 30/12/2026)"),
+                                    wxT("Programar el envío"), wxEmptyString, this);
+  if (date.IsEmpty()) return;
+  wxString time = wxGetTextFromUser(wxT("¿A qué hora? (hh:mm, por ejemplo 07:30)"), wxT("Programar el envío"),
+                                    wxEmptyString, this);
+  if (time.IsEmpty()) return;
+  long dd = 0, mm = 0, yy = 0, hh = 0, mi = 0;
+  if (date.Find(wxT('/')) == wxNOT_FOUND || wxSscanf(date, wxT("%ld/%ld/%ld"), &dd, &mm, &yy) != 3) {
+    wxMessageBox(wxT("La fecha debe ser día/mes/año."), wxT("Programar el envío"), wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  if (wxSscanf(time, wxT("%ld:%ld"), &hh, &mi) != 2) {
+    wxMessageBox(wxT("La hora debe ser hh:mm."), wxT("Programar el envío"), wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  wxDateTime when((wxDateTime::wxDateTime_t)dd, (wxDateTime::Month)(mm - 1), (int)yy, (int)hh, (int)mi);
+  if (!when.IsValid() || when.GetTicks() <= time(nullptr)) {
+    wxMessageBox(wxT("Esa fecha u hora no vale o ya ha pasado."), wxT("Programar el envío"),
+                 wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  schedule_at = (long long)when.GetTicks();
+  scheduled = true;
+  EndModal(wxID_OK);
+}
+
+// ------------------------------------------------------------------ aplicación
+class MailApp : public wxApp {
+ public:
+  bool OnInit() override;
+};
+
+wxIMPLEMENT_APP(MailApp);
+
+bool MailApp::OnInit() {
+  if (!wxApp::OnInit()) return false;
+  SetAppName(wxT("Servicios de Radio Mail"));
+  MainFrame* frame = new MainFrame();
+  frame->Show(true);
+  return true;
+}
+
+// ------------------------------------------------------------------ MainFrame
+MainFrame::MainFrame()
+    : wxFrame(nullptr, wxID_ANY, wxT("Servicios de Radio Mail"), wxDefaultPosition, wxSize(1000, 660)),
+      check_timer_(this),
+      outbox_timer_(this) {
+  settings_ = win::load_settings();
+  BuildMenus();
+  CreateStatusBar();
+
+  split_main_ = new wxSplitterWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_LIVE_UPDATE);
+  tree_ = new wxTreeCtrl(split_main_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                         wxTR_HAS_BUTTONS | wxTR_LINES_AT_ROOT | wxTR_SINGLE | wxBORDER_SIMPLE);
+  tree_->SetName(wxT("Carpetas"));
+  split_right_ = new wxSplitterWindow(split_main_, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_LIVE_UPDATE);
+  list_ = new wxListCtrl(split_right_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                         wxLC_REPORT | wxLC_SINGLE_SEL | wxBORDER_SIMPLE);
+  list_->SetName(wxT("Mensajes"));
+  list_->AppendColumn(wxT("Nuevo"), wxLIST_FORMAT_LEFT, 60);
+  list_->AppendColumn(wxT("De"), wxLIST_FORMAT_LEFT, 220);
+  list_->AppendColumn(wxT("Asunto"), wxLIST_FORMAT_LEFT, 320);
+  list_->AppendColumn(wxT("Fecha"), wxLIST_FORMAT_LEFT, 170);
+  read_ = new wxTextCtrl(split_right_, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                         wxTE_MULTILINE | wxTE_READONLY | wxBORDER_SIMPLE);
+  read_->SetName(wxT("Lectura del mensaje"));
+  split_right_->SplitHorizontally(list_, read_, 240);
+  split_main_->SplitVertically(tree_, split_right_, 260);
+  split_main_->SetMinimumPaneSize(120);
+  split_right_->SetMinimumPaneSize(120);
+
+  wxBoxSizer* s = new wxBoxSizer(wxVERTICAL);
+  s->Add(split_main_, 1, wxEXPAND);
+  SetSizer(s);
+
+  tray_ = new MailTray(this);
+  tray_->avisos = settings_.notify;
+  tray_->SetIcon(make_mail_icon(), wxT("Servicios de Radio Mail"));
+  UpdateTrayTip();
+
+  tree_->Bind(wxEVT_TREE_SEL_CHANGED, [this](wxTreeEvent& e) {
+    wxTreeItemId id = e.GetItem();
+    if (!id.IsOk()) return;
+    FolderData* data = dynamic_cast<FolderData*>(tree_->GetItemData(id));
+    if (!data) return;  // cuenta o raíz
+    size_t acc = data->account;
+    int folder = data->folder;
+    if (acc >= accounts_.size()) return;
+    cur_account_ = (int)acc;
+    if (folder >= 0 && folder < (int)accounts_[acc]->folders.size())
+      OpenFolder(acc, W2(accounts_[acc]->folders[(size_t)folder].name));
+    else if (!accounts_[acc]->folders_loaded)
+      Enqueue(acc, Job{JOB_FOLDERS, wxEmptyString, 0, nullptr});
+  });
+
+  list_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) { OpenSelectedMessage(); });
+  list_->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent&) { OpenSelectedMessage(); });
+  list_->Bind(wxEVT_KEY_DOWN, [this](wxKeyEvent& e) {
+    if (e.GetKeyCode() == WXK_DELETE) {
+      DeleteSelected();
+      return;
+    }
+    e.Skip();
+  });
+
+  Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckAll(); }, check_timer_.GetId());
+  Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckOutbox(); }, outbox_timer_.GetId());
+  check_timer_.Start(wxMax(1, settings_.check_minutes) * 60000);
+  outbox_timer_.Start(60000);
+
+  Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
+    if (wxGetKeyState(WXK_CONTROL) && wxGetKeyState(WXK_ALT)) {
+      e.Skip();
+      return;
+    }
+    Hide();
+    e.Veto();
+    Say(wxT("El programa sigue abierto en la bandeja del sistema"));
+  });
+
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+    Show(true);
+    Raise();
+  }, ID_TRAY_ABRIR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckAll(); }, ID_TRAY_COMPROBAR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+    tray_->avisos = !tray_->avisos;
+    settings_.notify = tray_->avisos;
+    win::save_settings(settings_);
+    Say(tray_->avisos ? wxT("Avisos de correo nuevo activados") : wxT("Avisos de correo nuevo desactivados"));
+  }, ID_TRAY_AVISOS);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Destroy(); }, ID_TRAY_SALIR);
+
+  std::vector<win::AccountConfig> loaded = win::load_accounts();
+  for (const auto& cfg : loaded) AddAccountNow(cfg);
+  PopulateTree();
+  for (size_t i = 0; i < accounts_.size(); ++i) {
+    Enqueue(i, Job{JOB_FOLDERS, wxEmptyString, 0, nullptr});
+    Enqueue(i, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
+  }
+  if (accounts_.empty()) Say(wxT("Añade una cuenta con Control A para empezar"));
+}
+
+MainFrame::~MainFrame() {
+  for (auto& a : accounts_) {
+    {
+      std::lock_guard<std::mutex> lk(a->mu);
+      a->stop = true;
+    }
+    a->cv.notify_all();
+    if (a->th.joinable()) a->th.join();
+  }
+  if (tray_) {
+    tray_->RemoveIcon();
+    delete tray_;
+  }
+}
+
+void MainFrame::BuildMenus() {
+  wxMenuBar* bar = new wxMenuBar();
+
+  wxMenu* archivo = new wxMenu();
+  archivo->Append(ID_ANADIR_CUENTA, wxT("Añadir cuenta...\tCtrl+A"));
+  archivo->Append(ID_COMPROBAR, wxT("Comprobar correo ahora\tF5"));
+  archivo->AppendSeparator();
+  archivo->Append(ID_ACTUALIZAR, wxT("Buscar actualizaciones\tCtrl+U"));
+  archivo->AppendSeparator();
+  archivo->Append(ID_SALIR, wxT("Salir"));
+  bar->Append(archivo, wxT("&Archivo"));
+
+  wxMenu* edicion = new wxMenu();
+  edicion->Append(wxID_COPY, wxT("Copiar\tCtrl+C"));
+  edicion->Append(wxID_SELECTALL, wxT("Seleccionar todo\tCtrl+E"));
+  edicion->Append(ID_GUARDAR_ADJUNTOS, wxT("Guardar los adjuntos..."));
+  bar->Append(edicion, wxT("&Edición"));
+
+  wxMenu* ver = new wxMenu();
+  ver->Append(ID_PANEL_CARPETAS, wxT("Ir a las carpetas\tF6"));
+  ver->Append(ID_PANEL_MENSAJES, wxT("Ir a los mensajes"));
+  ver->Append(ID_PANEL_LECTURA, wxT("Ir a la lectura"));
+  bar->Append(ver, wxT("&Ver"));
+
+  wxMenu* mensajes = new wxMenu();
+  mensajes->Append(ID_NUEVO, wxT("Mensaje nuevo\tCtrl+N"));
+  mensajes->Append(ID_RESPONDER, wxT("Responder\tCtrl+R"));
+  mensajes->Append(ID_REENVIAR, wxT("Reenviar\tCtrl+Mayús+R"));
+  mensajes->Append(ID_PROGRAMAR, wxT("Programar un envío\tCtrl+Mayús+N"));
+  mensajes->AppendSeparator();
+  mensajes->Append(ID_ELIMINAR, wxT("Eliminar el mensaje\tSupr"));
+  bar->Append(mensajes, wxT("&Mensajes"));
+
+  wxMenu* herramientas = new wxMenu();
+  herramientas->Append(ID_COMPROBAR, wxT("Comprobar correo ahora\tF5"));
+  herramientas->Append(ID_ACTUALIZAR, wxT("Buscar actualizaciones\tCtrl+U"));
+  bar->Append(herramientas, wxT("&Herramientas"));
+
+  wxMenu* ayuda = new wxMenu();
+  ayuda->Append(ID_ATAJOS, wxT("Atajos de teclado"));
+  ayuda->Append(ID_ACERCA, wxT("Acerca de Servicios de Radio Mail"));
+  bar->Append(ayuda, wxT("A&yuda"));
+
+  SetMenuBar(bar);
+
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { ShowAccountDialog(); }, ID_ANADIR_CUENTA);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckAll(); }, ID_COMPROBAR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Destroy(); }, ID_SALIR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Say(wxT("Buscando actualizaciones: se avisará cuando haya")); },
+       ID_ACTUALIZAR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Compose(wxEmptyString, wxEmptyString, wxEmptyString, false); },
+       ID_NUEVO);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Reply(false); }, ID_RESPONDER);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Reply(true); }, ID_REENVIAR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Compose(wxEmptyString, wxEmptyString, wxEmptyString, true); },
+       ID_PROGRAMAR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { DeleteSelected(); }, ID_ELIMINAR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+    if (cur_account_ < 0) return;
+    AccountWorker& a = *accounts_[(size_t)cur_account_];
+    if (a.attachments.empty()) {
+      Say(wxT("Este mensaje no tiene adjuntos"));
+      return;
+    }
+    wxDirDialog dlg(this, wxT("Elige la carpeta donde guardar los adjuntos"));
+    if (dlg.ShowModal() != wxID_OK) return;
+    int saved = 0;
+    for (const auto& att : a.attachments) {
+      wxString path = dlg.GetPath() + wxFileName::GetPathSeparator() + W2(att.filename);
+      FILE* f = wxFopen(path, wxT("wb"));
+      if (!f) continue;
+      fwrite(att.data.data(), 1, att.data.size(), f);
+      fclose(f);
+      ++saved;
+    }
+    Say(wxString::Format(wxT("Guardados %d adjuntos"), saved));
+  }, ID_GUARDAR_ADJUNTOS);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { tree_->SetFocus(); }, ID_PANEL_CARPETAS);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { list_->SetFocus(); }, ID_PANEL_MENSAJES);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { read_->SetFocus(); }, ID_PANEL_LECTURA);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+    wxMessageBox(
+        wxT("F5: actualizar la lista de correos del servidor\n"
+            "Ctrl+N: mensaje nuevo\n"
+            "Ctrl+Mayús+N: programar un envío\n"
+            "Ctrl+R: responder\n"
+            "Ctrl+Mayús+R: reenviar\n"
+            "Supr: eliminar el mensaje\n"
+            "F6: ir a las carpetas\n"
+            "Ctrl+A: añadir una cuenta\n"
+            "Ctrl+U: buscar actualizaciones\n"
+            "Alt+F4: cerrar a la bandeja del sistema\n"
+            "Ctrl+Alt+F4: cerrar del todo"),
+        wxT("Atajos de teclado"), wxOK | wxICON_INFORMATION, this);
+  }, ID_ATAJOS);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+    wxMessageBox(wxT("Servicios de Radio Mail\nGestor de correo accesible, multicuenta y multiservidor.\n"
+                     "Servicios de Radio"),
+                 wxT("Acerca de"), wxOK | wxICON_INFORMATION, this);
+  }, ID_ACERCA);
+
+  wxAcceleratorEntry entries[8];
+  entries[0].Set(wxACCEL_NORMAL, WXK_F5, ID_COMPROBAR);
+  entries[1].Set(wxACCEL_CTRL, 'N', ID_NUEVO);
+  entries[2].Set(wxACCEL_CTRL | wxACCEL_SHIFT, 'N', ID_PROGRAMAR);
+  entries[3].Set(wxACCEL_CTRL, 'R', ID_RESPONDER);
+  entries[4].Set(wxACCEL_CTRL | wxACCEL_SHIFT, 'R', ID_REENVIAR);
+  entries[5].Set(wxACCEL_NORMAL, WXK_F6, ID_PANEL_CARPETAS);
+  entries[6].Set(wxACCEL_CTRL, 'U', ID_ACTUALIZAR);
+  entries[7].Set(wxACCEL_CTRL, 'A', ID_ANADIR_CUENTA);
+  wxAcceleratorTable accel(8, entries);
+  SetAcceleratorTable(accel);
+}
+
+void MainFrame::Say(const wxString& text) {
+  if (GetStatusBar()) SetStatusText(text);
+  Notify(text);
+}
+
+void MainFrame::Notify(const wxString& text) {
+  if (tray_ && tray_->avisos) tray_->ShowBalloon(wxT("Servicios de Radio Mail"), text, 3000);
+}
+
+void MainFrame::UpdateTrayTip() {
+  if (!tray_) return;
+  wxString tip = wxT("Servicios de Radio Mail");
+  if (unread_ > 0) tip << wxT(" - ") << unread_ << wxT(" sin leer");
+  else tip << wxT(" - al día");
+  tray_->SetIcon(make_mail_icon(), tip);
+}
+
+void MainFrame::AddAccountNow(const win::AccountConfig& cfg) {
+  std::unique_ptr<AccountWorker> a(new AccountWorker());
+  a->cfg = cfg;
+  accounts_.push_back(std::move(a));
+  StartWorker(accounts_.size() - 1);
+}
+
+void MainFrame::StartWorker(size_t idx) {
+  accounts_[idx]->th = std::thread([this, idx] { WorkerLoop(idx); });
+}
+
+void MainFrame::WorkerLoop(size_t idx) {
+  AccountWorker& a = *accounts_[idx];
+  for (;;) {
+    Job j;
+    {
+      std::unique_lock<std::mutex> lk(a.mu);
+      a.cv.wait(lk, [&] { return a.stop || !a.jobs.empty(); });
+      if (a.stop && a.jobs.empty()) return;
+      j = a.jobs.front();
+      a.jobs.pop_front();
+    }
+    std::shared_ptr<Result> r = std::make_shared<Result>();
+    process_job(idx, a, j, *r);
+    CallAfter([this, r] { OnResult(r); });
+  }
+}
+
+void MainFrame::Enqueue(size_t account, Job job) {
+  if (account >= accounts_.size()) return;
+  AccountWorker& a = *accounts_[account];
+  {
+    std::lock_guard<std::mutex> lk(a.mu);
+    a.jobs.push_back(std::move(job));
+  }
+  a.cv.notify_one();
+}
+
+void MainFrame::CheckAll() {
+  for (size_t i = 0; i < accounts_.size(); ++i) Enqueue(i, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
+  if (cur_account_ >= 0 && !accounts_[(size_t)cur_account_]->open_folder.IsEmpty())
+    OpenFolder((size_t)cur_account_, accounts_[(size_t)cur_account_]->open_folder);
+  Say(wxT("Comprobando el correo..."));
+}
+
+void MainFrame::PopulateTree() {
+  tree_->DeleteAllItems();
+  wxTreeItemId root = tree_->AddRoot(wxT("Cuentas"));
+  for (size_t i = 0; i < accounts_.size(); ++i) {
+    AccountWorker& a = *accounts_[i];
+    wxString label = W2(a.cfg.name.empty() ? a.cfg.email : a.cfg.name);
+    label << wxT("  (") << W2(a.cfg.email) << wxT(")");
+    wxTreeItemId acc = tree_->AppendItem(root, label);
+    for (size_t f = 0; f < a.folders.size(); ++f) {
+      wxTreeItemId item = tree_->AppendItem(acc, W2(a.folders[f].display));
+      tree_->SetItemData(item, new FolderData(i, (int)f));
+    }
+    tree_->Expand(acc);
+  }
+}
+
+void MainFrame::OpenFolder(size_t idx, const wxString& folder) {
+  accounts_[idx]->open_folder = folder;
+  accounts_[idx]->messages.clear();
+  list_->DeleteAllItems();
+  read_->SetValue(wxEmptyString);
+  Enqueue(idx, Job{JOB_HEADERS, folder, 0, nullptr});
+  Say(wxString::Format(wxT("Abriendo %s..."), folder));
+}
+
+void MainFrame::OpenSelectedMessage() {
+  long row = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+  if (row < 0 || cur_account_ < 0) return;
+  AccountWorker& a = *accounts_[(size_t)cur_account_];
+  if ((size_t)row >= a.messages.size()) return;
+  Enqueue((size_t)cur_account_, Job{JOB_BODY, wxEmptyString, a.messages[(size_t)row].uid, nullptr});
+}
+
+wxString MainFrame::SelectedSender() const {
+  long row = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+  if (row < 0 || cur_account_ < 0) return wxEmptyString;
+  AccountWorker& a = *accounts_[(size_t)cur_account_];
+  if ((size_t)row >= a.messages.size()) return wxEmptyString;
+  return W2(a.messages[(size_t)row].from);
+}
+
+wxString MainFrame::SelectedSubject() const {
+  long row = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+  if (row < 0 || cur_account_ < 0) return wxEmptyString;
+  AccountWorker& a = *accounts_[(size_t)cur_account_];
+  if ((size_t)row >= a.messages.size()) return wxEmptyString;
+  return W2(a.messages[(size_t)row].subject);
+}
+
+std::string MainFrame::SelectedMessageId() const {
+  long row = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+  if (row < 0 || cur_account_ < 0) return std::string();
+  AccountWorker& a = *accounts_[(size_t)cur_account_];
+  if ((size_t)row >= a.messages.size()) return std::string();
+  return a.messages[(size_t)row].message_id;
+}
+
+void MainFrame::Reply(bool forward) {
+  if (cur_account_ < 0) return;
+  wxString subject = SelectedSubject();
+  if (subject.IsEmpty()) {
+    Say(wxT("Selecciona antes un mensaje"));
+    return;
+  }
+  AccountWorker& a = *accounts_[(size_t)cur_account_];
+  Message parsed;
+  if (!a.last_raw.empty()) parsed = parse_message(a.last_raw);
+  wxString body;
+  if (forward) {
+    if (!subject.StartsWith(wxT("Rv:"))) subject = wxT("Rv: ") + subject;
+    body << wxT("\n\n---------- Mensaje reenviado ----------\n") << wxT("De: ") << W2(parsed.from) << wxT("\n")
+         << wxT("Fecha: ") << W2(parsed.date) << wxT("\n") << wxT("Asunto: ") << W2(parsed.subject) << wxT("\n\n")
+         << W2(parsed.body_text);
+    Compose(wxEmptyString, subject, body, false);
+  } else {
+    if (!subject.StartsWith(wxT("Re:"))) subject = wxT("Re: ") + subject;
+    wxString quoted;
+    wxString text = W2(parsed.body_text);
+    wxArrayString lines = wxSplit(text, '\n');
+    for (size_t i = 0; i < lines.GetCount(); ++i) quoted << wxT("> ") << lines[i] << wxT("\n");
+    body << wxT("\n\nEl ") << W2(parsed.date) << wxT(", ") << W2(parsed.from) << wxT(" escribió:\n") << quoted;
+    Compose(SelectedSender(), subject, body, false);
+  }
+}
+
+void MainFrame::DeleteSelected() {
+  long row = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+  if (row < 0 || cur_account_ < 0) {
+    Say(wxT("Selecciona antes un mensaje"));
+    return;
+  }
+  AccountWorker& a = *accounts_[(size_t)cur_account_];
+  if ((size_t)row >= a.messages.size()) return;
+  if (wxMessageBox(wxT("¿Eliminar el mensaje seleccionado?"), wxT("Servicios de Radio Mail"),
+                   wxYES_NO | wxICON_QUESTION, this) != wxYES)
+    return;
+  Enqueue((size_t)cur_account_, Job{JOB_DELETE, wxEmptyString, a.messages[(size_t)row].uid, nullptr});
+}
+
+void MainFrame::Compose(const wxString& to, const wxString& subject, const wxString& body, bool ask_schedule) {
+  if (accounts_.empty()) {
+    wxMessageBox(wxT("Primero añade una cuenta con Control A."), wxT("Servicios de Radio Mail"),
+                 wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  size_t acc = cur_account_ >= 0 ? (size_t)cur_account_ : 0;
+  ComposeDialog dlg(this, acc, to, subject, body);
+  if (dlg.ShowModal() != wxID_OK) return;
+
+  OutgoingMessage m;
+  AccountWorker& a = *accounts_[acc];
+  m.from = a.cfg.name.empty() ? a.cfg.email : a.cfg.name + " <" + a.cfg.email + ">";
+  m.to = U8(dlg.To());
+  m.cc = U8(dlg.Cc());
+  m.subject = U8(dlg.Subject());
+  m.body = U8(dlg.Body());
+  m.message_id = SelectedMessageId();
+  m.in_reply_to = m.message_id;
+  m.references = m.message_id;
+  for (const auto& f : dlg.Files()) {
+    OutgoingAttachment att;
+    att.filename = U8(wxFileName(f).GetFullName());
+    att.media_type = mime_for(f);
+    if (!read_file(f, att.data)) {
+      wxMessageBox(wxT("No se pudo leer el adjunto ") + f, wxT("Servicios de Radio Mail"),
+                   wxOK | wxICON_WARNING, this);
+      return;
+    }
+    m.attachments.push_back(att);
+  }
+
+  if (dlg.scheduled && dlg.schedule_at > 0) {
+    win::ScheduledMail s;
+    s.account_email = a.cfg.email;
+    s.to = m.to;
+    s.cc = m.cc;
+    s.subject = m.subject;
+    s.body = m.body;
+    for (const auto& f : dlg.Files()) s.files.push_back(U8(f));
+    s.due = dlg.schedule_at;
+    std::vector<win::ScheduledMail> items = win::load_outbox();
+    items.push_back(s);
+    win::save_outbox(items);
+    wxDateTime when((time_t)dlg.schedule_at);
+    Say(wxT("Envío programado para el ") + when.Format(wxT("%d/%m/%Y a las %H:%M")));
+    return;
+  }
+
+  Job j;
+  j.kind = JOB_SEND;
+  j.mail = std::make_shared<OutgoingMessage>(m);
+  Say(wxT("Enviando el mensaje..."));
+  Enqueue(acc, j);
+}
+
+void MainFrame::CheckOutbox() {
+  std::vector<win::ScheduledMail> items = win::load_outbox();
+  if (items.empty()) return;
+  time_t now = time(nullptr);
+  std::vector<win::ScheduledMail> keep;
+  bool changed = false;
+  for (auto& m : items) {
+    if (m.due > (long long)now) {
+      keep.push_back(m);
+      continue;
+    }
+    size_t idx = accounts_.size();
+    for (size_t i = 0; i < accounts_.size(); ++i)
+      if (accounts_[i]->cfg.email == m.account_email) idx = i;
+    if (idx == accounts_.size()) {
+      keep.push_back(m);
+      continue;
+    }
+    OutgoingMessage out;
+    AccountWorker& a = *accounts_[idx];
+    out.from = a.cfg.name.empty() ? a.cfg.email : a.cfg.name + " <" + a.cfg.email + ">";
+    out.to = m.to;
+    out.cc = m.cc;
+    out.subject = m.subject;
+    out.body = m.body;
+    for (const auto& f : m.files) {
+      OutgoingAttachment att;
+      wxFileName fn(W2(f));
+      att.filename = U8(fn.GetFullName());
+      att.media_type = mime_for(W2(f));
+      if (read_file(W2(f), att.data)) out.attachments.push_back(att);
+    }
+    Job j;
+    j.kind = JOB_SEND;
+    j.mail = std::make_shared<OutgoingMessage>(out);
+    Enqueue(idx, j);
+    changed = true;
+    Say(wxT("Enviando el mensaje programado"));
+  }
+  if (changed) win::save_outbox(keep);
+}
+
+void MainFrame::ShowAccountDialog() {
+  AccountDialog dlg(this);
+  if (dlg.ShowModal() != wxID_OK || !dlg.saved) return;
+  win::AccountConfig cfg = dlg.result();
+  AddAccountNow(cfg);
+  SaveAccounts();
+  PopulateTree();
+  Enqueue(accounts_.size() - 1, Job{JOB_FOLDERS, wxEmptyString, 0, nullptr});
+  Enqueue(accounts_.size() - 1, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
+  Say(wxT("Cuenta añadida: ") + W2(cfg.email));
+}
+
+void MainFrame::SaveAccounts() {
+  std::vector<win::AccountConfig> list;
+  for (auto& a : accounts_) list.push_back(a->cfg);
+  win::save_accounts(list);
+}
+
+void MainFrame::OnResult(std::shared_ptr<Result> r) {
+  if (r->account >= accounts_.size()) return;
+  AccountWorker& a = *accounts_[r->account];
+  switch (r->kind) {
+    case JOB_FOLDERS:
+      if (!r->ok) {
+        Say(wxT("No se pudo abrir ") + W2(a.cfg.email) + wxT(": ") + r->error);
+        break;
+      }
+      a.folders = r->folders;
+      a.folders_loaded = true;
+      PopulateTree();
+      break;
+    case JOB_HEADERS:
+      if (!r->ok) {
+        Say(wxT("No se pudo leer la carpeta: ") + r->error);
+        break;
+      }
+      a.messages = r->heads;
+      a.open_folder = r->folder;
+      list_->DeleteAllItems();
+      for (size_t i = 0; i < a.messages.size(); ++i) {
+        const ImapHeaderInfo& h = a.messages[i];
+        long row = list_->InsertItem((long)i, h.seen ? wxT(" ") : wxT("Nuevo"));
+        list_->SetItem(row, 1, W2(h.from));
+        list_->SetItem(row, 2, h.subject.empty() ? wxT("(sin asunto)") : W2(h.subject));
+        list_->SetItem(row, 3, W2(h.date));
+      }
+      Say(wxString::Format(wxT("%d mensajes en %s"), (int)a.messages.size(), r->folder));
+      break;
+    case JOB_BODY:
+      if (!r->ok) {
+        Say(wxT("No se pudo abrir el mensaje: ") + r->error);
+        break;
+      }
+      a.last_raw = r->raw;
+      {
+        Message m = parse_message(r->raw);
+        a.attachments = m.attachments;
+        read_->SetValue(display_message(m));
+        read_->SetFocus();
+      }
+      break;
+    case JOB_CHECK:
+      if (!r->ok) break;
+      if (r->new_mail) {
+        unread_ += r->new_count;
+        UpdateTrayTip();
+        SaveAccounts();
+        Say(wxString::Format(wxT("%d mensajes nuevos en %s"), r->new_count, W2(a.cfg.email)));
+        if (!a.open_folder.IsEmpty() && (int)r->account == cur_account_)
+          OpenFolder(r->account, a.open_folder);
+      }
+      break;
+    case JOB_DELETE:
+      if (!r->ok) {
+        Say(wxT("No se pudo borrar: ") + r->error);
+        break;
+      }
+      Say(wxT("Mensaje borrado"));
+      if (!a.open_folder.IsEmpty()) OpenFolder(r->account, a.open_folder);
+      break;
+    case JOB_SEND:
+      if (!r->ok) {
+        wxMessageBox(wxT("No se pudo enviar el mensaje.\n\n") + r->error, wxT("Servicios de Radio Mail"),
+                     wxOK | wxICON_WARNING, this);
+        Say(wxT("No se pudo enviar: ") + r->error);
+        break;
+      }
+      Say(wxT("Mensaje enviado"));
+      break;
+  }
+}
