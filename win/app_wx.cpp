@@ -359,7 +359,7 @@ class AccountDialog : public wxDialog {
   bool saved = false;
 
  private:
-  void OnEmailChanged(wxCommandEvent&);
+  void OnEmailChanged(wxFocusEvent&);
   void OnSave(wxCommandEvent&);
 
   wxTextCtrl* name_ = nullptr;
@@ -424,7 +424,7 @@ AccountDialog::AccountDialog(wxWindow* parent) : wxDialog(parent, wxID_ANY, wxT(
   Bind(wxEVT_BUTTON, &AccountDialog::OnSave, this, wxID_OK);
 }
 
-void AccountDialog::OnEmailChanged(wxCommandEvent& e) {
+void AccountDialog::OnEmailChanged(wxFocusEvent& e) {
   e.Skip();
   wxString email = email_->GetValue().Trim().Trim(false);
   if (email.Find(wxT('@')) == wxNOT_FOUND) return;
