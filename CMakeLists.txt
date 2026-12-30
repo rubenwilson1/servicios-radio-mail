@@ -37,7 +37,7 @@ if(WIN32)
   )
   target_include_directories(servicios_radio_correo PRIVATE core)
   target_link_libraries(servicios_radio_correo core ${wxWidgets_LIBRARIES}
-    secur32 crypt32 ws2_32 user32 gdi32 shell32 comctl32 comdlg32 ole32 oleaut32 uuid)
+    secur32 crypt32 ws2_32 winhttp user32 gdi32 shell32 comctl32 comdlg32 ole32 oleaut32 uuid)
   if(DEFINED SRC_BUILD_ID)
     target_compile_definitions(servicios_radio_correo PRIVATE SRC_BUILD_ID="${SRC_BUILD_ID}")
   endif()

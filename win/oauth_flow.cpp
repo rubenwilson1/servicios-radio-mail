@@ -6,6 +6,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <winhttp.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -16,7 +17,6 @@
 #include "../core/oauth.h"
 #include "../core/util.h"
 #include "oauth_secret.h"
-#include "transport_schannel.h"
 
 namespace win {
 namespace {
@@ -84,35 +84,61 @@ std::string http_body(const std::string& raw) {
 
 bool https_post_form(const std::string& host, const std::string& path, const std::string& body,
                      std::string& response, std::string& err) {
-  SchannelTransport t;
-  if (!t.open(host, 443, true, err)) return false;
-  std::string req = "POST " + path + " HTTP/1.1\r\nHost: " + host + "\r\n";
-  req += "Content-Type: application/x-www-form-urlencoded\r\n";
-  req += "Accept: application/json\r\n";
-  req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-  req += "Connection: close\r\n\r\n";
-  req += body;
-  if (!t.write_all(req, err)) { t.close(); return false; }
-  std::string raw;
-  char buf[4096];
-  for (;;) {
-    int n = t.read_some(buf, (int)sizeof(buf), err);
-    if (n < 0) { t.close(); return false; }
-    if (n == 0) break;
-    raw.append(buf, (size_t)n);
-    if (raw.size() > 1024 * 1024) break;
-  }
-  t.close();
-  if (raw.empty()) {
-    err = "respuesta vacia del servidor";
+  // WinHTTP: es el cliente HTTP del propio Windows. Se usa aqui en vez de
+  // SChannel a mano porque Google rechaza el cifrado de nuestra pila TLS en
+  // este servidor (SEC_E_ENCRYPT_FAILURE) y WinHTTP ya lo trae resuelto.
+  std::wstring whost(host.begin(), host.end());
+  std::wstring wpath(path.begin(), path.end());
+
+  HINTERNET session = WinHttpOpen(L"Servicios de Radio Mail/1.0",
+                                  WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session) {
+    err = "no se pudo abrir la conexion HTTP";
     return false;
   }
-  response = http_body(raw);
-  if (response.empty()) {
-    err = "respuesta sin cuerpo del servidor";
-    return false;
+  bool ok = false;
+  HINTERNET conn = WinHttpConnect(session, whost.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+  HINTERNET req = nullptr;
+  if (!conn) {
+    err = "no se pudo conectar con " + host;
+  } else {
+    req = WinHttpOpenRequest(conn, L"POST", wpath.c_str(), nullptr, WINHTTP_NO_REFERER,
+                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
   }
-  return true;
+  if (conn && !req) err = "no se pudo preparar la peticion";
+  if (req) {
+    const wchar_t* headers = L"Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n";
+    BOOL sent = WinHttpSendRequest(req, headers, (DWORD)-1L, (LPVOID)body.data(),
+                                   (DWORD)body.size(), (DWORD)body.size(), 0);
+    if (!sent) {
+      err = "no se pudo enviar la peticion a " + host;
+    } else if (!WinHttpReceiveResponse(req, nullptr)) {
+      err = "no hubo respuesta de " + host;
+    } else {
+      DWORD available = 0;
+      std::string raw;
+      do {
+        available = 0;
+        if (!WinHttpQueryDataAvailable(req, &available)) break;
+        if (available == 0) break;
+        std::string chunk(available, '\0');
+        DWORD read = 0;
+        if (!WinHttpReadData(req, &chunk[0], available, &read)) break;
+        raw.append(chunk.data(), read);
+      } while (available > 0);
+      if (raw.empty()) {
+        err = "respuesta vacia de " + host;
+      } else {
+        response = raw;
+        ok = true;
+      }
+    }
+  }
+  if (req) WinHttpCloseHandle(req);
+  if (conn) WinHttpCloseHandle(conn);
+  WinHttpCloseHandle(session);
+  return ok;
 }
 
 namespace {
