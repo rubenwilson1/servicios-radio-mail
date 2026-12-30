@@ -9,39 +9,46 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
-      wxWidgets_CONFIGURATION: mswu
+      VCPKG_ROOT: C:\vcpkg
     steps:
       - uses: actions/checkout@v4
 
-      - name: Descargar wxWidgets 3.2.6 precompilado
+      - name: Caché de vcpkg
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg\installed
+            C:\vcpkg\packages
+          key: vcpkg-wxwidgets-1
+
+      - name: Preparar vcpkg
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri https://github.com/wxWidgets/wxWidgets/releases/download/v3.2.6/wxMSW-3.2.6_vc14x_x64_Dev.7z -OutFile wx-dev.7z
-          Invoke-WebRequest -Uri https://github.com/wxWidgets/wxWidgets/releases/download/v3.2.6/wxMSW-3.2.6_vc14x_x64_ReleaseDLL.7z -OutFile wx-dll.7z
-          7z x wx-dev.7z -oC:\wx -y | Out-Null
-          7z x wx-dll.7z -oC:\wx -y | Out-Null
-          Write-Host '--- contenido de C:\wx ---'
-          Get-ChildItem C:\wx | Select-Object Name | Format-Table | Out-String | Write-Host
-          Get-ChildItem C:\wx -Recurse -Filter wx.h -ErrorAction SilentlyContinue | Select-Object -First 5 FullName | Format-Table | Out-String | Write-Host
-          $h = Get-ChildItem -Path C:\wx -Recurse -Filter wx.h -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*include\wx\wx.h' } | Select-Object -First 1
-          if (-not $h) { throw 'no se encontro wx.h' }
-          $root = Split-Path (Split-Path $h.FullName -Parent) -Parent
-          $lib = Get-ChildItem -Path $root -Recurse -Directory -Filter 'vc14x_x64_dll' | Select-Object -First 1
-          if (-not $lib) { throw 'no se encontro la carpeta de librerias' }
-          New-Item -ItemType Directory -Force C:\wx\dll | Out-Null
-          Copy-Item "$($lib.FullName)\*.dll" C:\wx\dll -Force
-          "wxWidgets_ROOT_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "wxWidgets_LIB_DIR=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Get-ChildItem C:\wx\dll\*.dll | Select-Object -First 5 Name
+          if (-not (Test-Path C:\vcpkg)) { git clone --depth 1 https://github.com/microsoft/vcpkg C:\vcpkg }
+          C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Instalar wxWidgets
+        shell: pwsh
+        run: C:\vcpkg\vcpkg.exe install wxwidgets:x64-windows --clean-after-build
 
       - name: Configurar
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
 
       - name: Compilar
         run: cmake --build build --config Release
 
       - name: Pruebas del motor (IMAP, SMTP, MIME)
         run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Copiar las DLL que necesita el programa
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dlls | Out-Null
+          Get-ChildItem build\Release\*.exe | ForEach-Object {
+            & "C:\vcpkg\vcpkg.exe" depend-info --triplet x64-windows wxwidgets 2>$null | Out-Null
+          }
+          Copy-Item C:\vcpkg\installed\x64-windows\bin\*.dll dlls -Force
+          Get-ChildItem dlls | Select-Object -First 5 Name
 
       - name: Instalar Inno Setup
         run: choco install innosetup --no-progress -y
