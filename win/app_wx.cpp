@@ -461,6 +461,7 @@ enum {
   ID_TRAY_SALIR,
   ID_TIMER_CHECK,
   ID_TIMER_OUTBOX,
+  ID_TIMER_MOSTRAR,
 };
 
 class MainFrame;
@@ -503,6 +504,7 @@ class MainFrame : public wxFrame {
   void LoadMore();
   void LoadAll();
   void ToggleDescargarTodo();
+  void Mostrar();
   void OpenSelectedMessage();
   void Reply(bool forward);
   void DeleteSelected();
@@ -521,6 +523,8 @@ class MainFrame : public wxFrame {
   MailTray* tray_ = nullptr;
   wxTimer check_timer_;
   wxTimer outbox_timer_;
+  wxTimer mostrar_timer_;
+  HANDLE mostrar_evento_ = nullptr;  // lo pulsa otra instancia al abrirse
   std::vector<std::unique_ptr<AccountWorker>> accounts_;
   win::Settings settings_;
   int unread_ = 0;
@@ -988,6 +992,13 @@ bool MailApp::OnInit() {
   // El nombre lo usa también el instalador para saber que la app está en marcha.
   HANDLE instancia = CreateMutexW(nullptr, TRUE, L"ServiciosRadioMailMutex");
   if (instancia != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+    // Ya hay una abierta: se le dice que se muestre (aunque esté en la bandeja)
+    // y esta se cierra sin hacer nada más.
+    HANDLE aviso = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"ServiciosRadioMailMostrar");
+    if (aviso) {
+      SetEvent(aviso);
+      CloseHandle(aviso);
+    }
     CloseHandle(instancia);
     return false;
   }
@@ -1095,7 +1106,8 @@ class MessageWindow : public wxFrame {
 MainFrame::MainFrame()
     : wxFrame(nullptr, wxID_ANY, wxT("Servicios de Radio Mail"), wxDefaultPosition, wxSize(1000, 660)),
       check_timer_(this, ID_TIMER_CHECK),
-      outbox_timer_(this, ID_TIMER_OUTBOX) {
+      outbox_timer_(this, ID_TIMER_OUTBOX),
+      mostrar_timer_(this, ID_TIMER_MOSTRAR) {
   settings_ = win::load_settings();
   BuildMenus();
   CreateStatusBar();
@@ -1150,6 +1162,13 @@ MainFrame::MainFrame()
   Bind(wxEVT_TIMER, [this](wxTimerEvent&) { CheckOutbox(); }, outbox_timer_.GetId());
   check_timer_.Start(60000);  // cada minuto se mira que cuentas tocan
   outbox_timer_.Start(60000);
+  // Si se abre el programa otra vez estando en la bandeja, esta instancia se
+  // entera por este evento y se vuelve a mostrar.
+  mostrar_evento_ = CreateEventW(nullptr, FALSE, FALSE, L"ServiciosRadioMailMostrar");
+  mostrar_timer_.Start(700);
+  Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+    if (mostrar_evento_ && WaitForSingleObject(mostrar_evento_, 0) == WAIT_OBJECT_0) Mostrar();
+  }, mostrar_timer_.GetId());
 
   // Ctrl+Alt+F4 llega por el atajo y también por aquí: cualquiera de las dos
   // vías marca salir_de_verdad_ para que el cierre no acabe en la bandeja.
@@ -1168,13 +1187,14 @@ MainFrame::MainFrame()
     }
     Hide();
     e.Veto();
-    Say(wxT("El programa sigue abierto en la bandeja del sistema"));
+    Say(wxT("El programa sigue abierto en la bandeja del sistema. Para volver, doble clic en el "
+            "icono de la bandeja o abre otra vez el programa"));
   });
 
-  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
-    Show(true);
-    Raise();
-  }, ID_TRAY_ABRIR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Mostrar(); }, ID_TRAY_ABRIR);
+  // Doble clic en el icono de la bandeja: lo mismo que Abrir.
+  tray_->Bind(wxEVT_TASKBAR_LEFT_DCLICK, [this](wxTaskBarIconEvent&) { Mostrar(); });
+  tray_->Bind(wxEVT_TASKBAR_LEFT_UP, [this](wxTaskBarIconEvent&) { Mostrar(); });
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckAll(); }, ID_TRAY_COMPROBAR);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     tray_->avisos = !tray_->avisos;
@@ -1197,6 +1217,11 @@ MainFrame::MainFrame()
 }
 
 MainFrame::~MainFrame() {
+  mostrar_timer_.Stop();
+  if (mostrar_evento_) {
+    CloseHandle(mostrar_evento_);
+    mostrar_evento_ = nullptr;
+  }
   for (auto& a : accounts_) {
     {
       std::lock_guard<std::mutex> lk(a->mu);
@@ -1504,6 +1529,16 @@ void MainFrame::OpenFolder(size_t idx, const wxString& folder) {
   trabajo.want = want_;
   Enqueue(idx, trabajo);
   Say(wxString::Format(wxT("Abriendo %s..."), folder.c_str()));
+}
+
+// Volver a la ventana esté como esté: minimizada, oculta en la bandeja o
+// detras de otras ventanas.
+void MainFrame::Mostrar() {
+  if (IsIconized()) Iconize(false);
+  if (!IsShown()) Show(true);
+  Raise();
+  if (tree_) tree_->SetFocus();
+  SetStatusText(wxT("Aquí está Servicios de Radio Mail"));
 }
 
 void MainFrame::ToggleDescargarTodo() {
