@@ -540,6 +540,13 @@ AccountsDialog::AccountsDialog(MainFrame* frame, const std::vector<std::unique_p
   SetSizer(v);
   CentreOnParent();
   if (!items.IsEmpty()) list_->SetSelection(0);
+  // Los botones tienen identificadores propios: wxDialog no los cierra solo,
+  // hay que terminar el diálogo a mano o el botón no hace nada.
+  Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(ADD); }, ADD);
+  Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(EDIT); }, EDIT);
+  Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(REMOVE); }, REMOVE);
+  // Entrar sobre una cuenta (doble clic o Intro) abre directamente la edición.
+  list_->Bind(wxEVT_LISTBOX_DCLICK, [this](wxCommandEvent&) { EndModal(EDIT); });
 }
 
 // ------------------------------------------------------------------ redacción

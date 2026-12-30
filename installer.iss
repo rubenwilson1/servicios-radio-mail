@@ -3,6 +3,7 @@
 [Setup]
 AppName=Servicios de Radio Mail
 AppVersion=0.1.3
+LicenseFile=LICENCIA.txt
 AppPublisher=Servicios de Radio
 AppPublisherURL=https://serviciosderadio.com
 DefaultDirName={autopf}\Servicios de Radio Mail
