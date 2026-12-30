@@ -214,7 +214,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.1-dev";
+const char* kAppVersion = "0.1.2-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -269,6 +269,7 @@ wxIcon make_mail_icon() {
 enum {
   ID_COMPROBAR = wxID_HIGHEST + 200,
   ID_ANADIR_CUENTA,
+  ID_CUENTAS,
   ID_ACTUALIZAR,
   ID_SALIR,
   ID_NUEVO,
@@ -331,6 +332,9 @@ class MainFrame : public wxFrame {
   void DeleteSelected();
   void CheckOutbox();
   void ShowAccountDialog();
+  void ShowAccountsDialog();
+  void RemoveAccount(size_t idx);
+  void UpdateAccount(size_t idx, const win::AccountConfig& cfg);
   wxString SelectedSender() const;
   wxString SelectedSubject() const;
   std::string SelectedMessageId() const;
@@ -363,7 +367,7 @@ wxMenu* MailTray::CreatePopupMenu() {
 // ------------------------------------------------------------------ diálogo de cuenta
 class AccountDialog : public wxDialog {
  public:
-  explicit AccountDialog(wxWindow* parent);
+  explicit AccountDialog(wxWindow* parent, const win::AccountConfig* existing = nullptr);
   win::AccountConfig result() const { return cfg_; }
   bool saved = false;
 
@@ -385,7 +389,8 @@ class AccountDialog : public wxDialog {
   win::AccountConfig cfg_;
 };
 
-AccountDialog::AccountDialog(wxWindow* parent) : wxDialog(parent, wxID_ANY, wxT("Añadir una cuenta de correo")) {
+AccountDialog::AccountDialog(wxWindow* parent, const win::AccountConfig* existing)
+    : wxDialog(parent, wxID_ANY, existing ? wxT("Editar la cuenta de correo") : wxT("Añadir una cuenta de correo")) {
   wxBoxSizer* v = new wxBoxSizer(wxVERTICAL);
   wxFlexGridSizer* g = new wxFlexGridSizer(2, 8, 8);
   g->AddGrowableCol(1);
@@ -425,10 +430,34 @@ AccountDialog::AccountDialog(wxWindow* parent) : wxDialog(parent, wxID_ANY, wxT(
   v->Add(g, 1, wxEXPAND | wxALL, 12);
   smtp_tls_ = new wxCheckBox(this, wxID_ANY, wxT("Usar STARTTLS si el servidor lo pide"));
   v->Add(smtp_tls_, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
+
+  wxStaticText* ayuda = new wxStaticText(
+      this, wxID_ANY,
+      wxT("Si la cuenta es de Gmail, Google no acepta la contraseña normal: hay que crear una\n"
+          "contraseña de aplicación en la página de seguridad de la cuenta de Google y pegarla aquí."));
+  v->Add(ayuda, 0, wxLEFT | wxRIGHT, 12);
+  wxButton* pass_help = new wxButton(this, wxID_ANY, wxT("Abrir la página de contraseñas de aplicación"));
+  v->Add(pass_help, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+  pass_help->Bind(wxEVT_BUTTON, [](wxCommandEvent&) {
+    wxLaunchDefaultBrowser(wxT("https://myaccount.google.com/apppasswords"));
+  });
   v->Add(CreateStdDialogButtonSizer(wxOK | wxCANCEL), 0, wxEXPAND | wxALL, 12);
 
   SetSizerAndFit(v);
   CentreOnParent();
+  if (existing) {
+    cfg_ = *existing;
+    name_->SetValue(W2(cfg_.name));
+    email_->SetValue(W2(cfg_.email));
+    user_->SetValue(W2(cfg_.user));
+    imap_host_->SetValue(W2(cfg_.imap_host));
+    imap_port_->SetValue(wxString::Format(wxT("%d"), cfg_.imap_port));
+    imap_ssl_->SetValue(cfg_.imap_ssl);
+    smtp_host_->SetValue(W2(cfg_.smtp_host));
+    smtp_port_->SetValue(wxString::Format(wxT("%d"), cfg_.smtp_port));
+    smtp_ssl_->SetValue(cfg_.smtp_ssl);
+    smtp_tls_->SetValue(cfg_.smtp_starttls);
+  }
   email_->Bind(wxEVT_KILL_FOCUS, &AccountDialog::OnEmailChanged, this);
   Bind(wxEVT_BUTTON, &AccountDialog::OnSave, this, wxID_OK);
 }
@@ -463,7 +492,7 @@ void AccountDialog::OnSave(wxCommandEvent&) {
   cfg_.name = U8(name_->GetValue());
   cfg_.email = U8(email);
   cfg_.user = U8(user_->GetValue().Trim().IsEmpty() ? email : user_->GetValue());
-  cfg_.password = U8(pass_->GetValue());
+  if (!pass_->GetValue().IsEmpty()) cfg_.password = U8(pass_->GetValue());
   cfg_.imap_host = U8(imap_host_->GetValue().Trim());
   long port = 993;
   imap_port_->GetValue().ToLong(&port);
@@ -477,6 +506,40 @@ void AccountDialog::OnSave(wxCommandEvent&) {
   cfg_.smtp_starttls = smtp_tls_->GetValue();
   saved = true;
   EndModal(wxID_OK);
+}
+
+// ------------------------------------------------------------------ gestor de cuentas
+class AccountsDialog : public wxDialog {
+ public:
+  AccountsDialog(MainFrame* frame, const std::vector<std::unique_ptr<AccountWorker>>& accounts);
+  int selected() const { return list_->GetSelection(); }
+  enum { ADD = wxID_HIGHEST + 300, EDIT, REMOVE };
+  wxListBox* list_ = nullptr;
+};
+
+AccountsDialog::AccountsDialog(MainFrame* frame, const std::vector<std::unique_ptr<AccountWorker>>& accounts)
+    : wxDialog(frame, wxID_ANY, wxT("Cuentas de correo"), wxDefaultPosition, wxSize(560, 420)) {
+  wxBoxSizer* v = new wxBoxSizer(wxVERTICAL);
+  v->Add(new wxStaticText(this, wxID_ANY, wxT("Cuentas configuradas:")), 0, wxALL, 10);
+  wxArrayString items;
+  for (const auto& a : accounts) {
+    wxString label = W2(a->cfg.name.empty() ? a->cfg.email : a->cfg.name);
+    label << wxT("  (") << W2(a->cfg.email) << wxT(")  ") << W2(a->cfg.imap_host);
+    items.Add(label);
+  }
+  list_ = new wxListBox(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, items, wxLB_SINGLE);
+  list_->SetName(wxT("Lista de cuentas"));
+  v->Add(list_, 1, wxEXPAND | wxLEFT | wxRIGHT, 10);
+  wxBoxSizer* botones = new wxBoxSizer(wxHORIZONTAL);
+  botones->Add(new wxButton(this, ADD, wxT("Añadir...")), 0, wxRIGHT, 8);
+  botones->Add(new wxButton(this, EDIT, wxT("Editar...")), 0, wxRIGHT, 8);
+  botones->Add(new wxButton(this, REMOVE, wxT("Eliminar")), 0, wxRIGHT, 8);
+  botones->AddStretchSpacer();
+  botones->Add(new wxButton(this, wxID_CANCEL, wxT("Cerrar")), 0);
+  v->Add(botones, 0, wxEXPAND | wxALL, 10);
+  SetSizer(v);
+  CentreOnParent();
+  if (!items.IsEmpty()) list_->SetSelection(0);
 }
 
 // ------------------------------------------------------------------ redacción
@@ -747,6 +810,7 @@ void MainFrame::BuildMenus() {
 
   wxMenu* archivo = new wxMenu();
   archivo->Append(ID_ANADIR_CUENTA, wxT("Añadir cuenta...\tCtrl+A"));
+  archivo->Append(ID_CUENTAS, wxT("Cuentas..."));
   archivo->Append(ID_COMPROBAR, wxT("Comprobar correo ahora\tF5"));
   archivo->AppendSeparator();
   archivo->Append(ID_ACTUALIZAR, wxT("Buscar actualizaciones\tCtrl+U"));
@@ -788,6 +852,7 @@ void MainFrame::BuildMenus() {
   SetMenuBar(bar);
 
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { ShowAccountDialog(); }, ID_ANADIR_CUENTA);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { ShowAccountsDialog(); }, ID_CUENTAS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckAll(); }, ID_COMPROBAR);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { Destroy(); }, ID_SALIR);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckForUpdates(true); }, ID_ACTUALIZAR);
@@ -1155,6 +1220,73 @@ void MainFrame::ShowAccountDialog() {
   Enqueue(accounts_.size() - 1, Job{JOB_FOLDERS, wxEmptyString, 0, nullptr});
   Enqueue(accounts_.size() - 1, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
   Say(wxT("Cuenta añadida: ") + W2(cfg.email));
+}
+
+void MainFrame::RemoveAccount(size_t idx) {
+  if (idx >= accounts_.size()) return;
+  {
+    std::lock_guard<std::mutex> lk(accounts_[idx]->mu);
+    accounts_[idx]->stop = true;
+  }
+  accounts_[idx]->cv.notify_all();
+  if (accounts_[idx]->th.joinable()) accounts_[idx]->th.join();
+  accounts_.erase(accounts_.begin() + (long)idx);
+  if (cur_account_ >= (int)accounts_.size()) cur_account_ = (int)accounts_.size() - 1;
+  SaveAccounts();
+  PopulateTree();
+  list_->DeleteAllItems();
+  read_->SetValue(wxEmptyString);
+  Say(wxT("Cuenta eliminada"));
+}
+
+void MainFrame::UpdateAccount(size_t idx, const win::AccountConfig& cfg) {
+  if (idx >= accounts_.size()) return;
+  AccountWorker& a = *accounts_[idx];
+  // Se cierra la conexión abierta para que la próxima vez entre con los datos nuevos.
+  drop_conn(a);
+  a.cfg = cfg;
+  a.folders.clear();
+  a.folders_loaded = false;
+  a.open_folder.Clear();
+  a.messages.clear();
+  SaveAccounts();
+  PopulateTree();
+  list_->DeleteAllItems();
+  read_->SetValue(wxEmptyString);
+  Enqueue(idx, Job{JOB_FOLDERS, wxEmptyString, 0, nullptr});
+  Enqueue(idx, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
+  Say(wxT("Cuenta actualizada: ") + W2(cfg.email));
+}
+
+void MainFrame::ShowAccountsDialog() {
+  for (;;) {
+    AccountsDialog dlg(this, accounts_);
+    int r = dlg.ShowModal();
+    if (r == wxID_CANCEL || r == wxID_CLOSE) return;
+    int sel = dlg.selected();
+    if (r == AccountsDialog::ADD) {
+      ShowAccountDialog();
+      continue;
+    }
+    if (sel < 0 || sel >= (int)accounts_.size()) {
+      wxMessageBox(wxT("Selecciona antes una cuenta."), wxT("Cuentas"), wxOK | wxICON_INFORMATION, this);
+      continue;
+    }
+    if (r == AccountsDialog::EDIT) {
+      AccountDialog ed(this, &accounts_[(size_t)sel]->cfg);
+      if (ed.ShowModal() == wxID_OK && ed.saved) UpdateAccount((size_t)sel, ed.result());
+      continue;
+    }
+    if (r == AccountsDialog::REMOVE) {
+      wxString email = W2(accounts_[(size_t)sel]->cfg.email);
+      if (wxMessageBox(wxT("¿Eliminar la cuenta ") + email + wxT("? Los mensajes siguen en el servidor."),
+                       wxT("Eliminar cuenta"), wxYES_NO | wxICON_QUESTION, this) != wxYES)
+        continue;
+      RemoveAccount((size_t)sel);
+      continue;
+    }
+    return;
+  }
 }
 
 void MainFrame::SaveAccounts() {
