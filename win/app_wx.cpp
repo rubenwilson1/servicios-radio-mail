@@ -46,12 +46,14 @@ struct Job {
   wxString folder;
   unsigned uid = 0;
   std::shared_ptr<OutgoingMessage> mail;
+  int want = 100;  // cuantos mensajes se piden al abrir una carpeta
 };
 
 struct Result {
   int kind = 0;
   size_t account = 0;
   bool ok = false;
+  int total = 0;  // mensajes que hay en la carpeta
   wxString error;
   wxString folder;
   unsigned uid = 0;
@@ -151,7 +153,8 @@ void process_job(size_t idx, AccountWorker& a, const Job& j, Result& r) {
       int exists = 0;
       long uv = 0;
       if (!a.imap->select_folder(U8(j.folder), exists, uv, err)) { r.error = W2(err); drop_conn(a); return; }
-      if (!a.imap->fetch_recent(exists, 100, r.heads, err)) { r.error = W2(err); drop_conn(a); return; }
+      if (!a.imap->fetch_recent(exists, j.want, r.heads, err)) { r.error = W2(err); drop_conn(a); return; }
+      r.total = exists;
       r.folder = j.folder;
       r.ok = true;
       return;
@@ -256,7 +259,7 @@ const char* kVersionUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
 const char* kSetupUrl =
     "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
-const char* kAppVersion = "0.1.13-dev";
+const char* kAppVersion = "0.1.14-dev";
 
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
@@ -322,7 +325,8 @@ enum {
   ID_GUARDAR_ADJUNTOS,
   ID_PANEL_CARPETAS,
   ID_PANEL_MENSAJES,
-  ID_PANEL_LECTURA,
+  ID_CARGAR_MAS,
+  ID_CARGAR_TODO,
   ID_ATAJOS,
   ID_ACERCA,
   ID_TRAY_ABRIR,
@@ -369,6 +373,8 @@ class MainFrame : public wxFrame {
   void OnResult(std::shared_ptr<Result> r);
   void PopulateTree();
   void OpenFolder(size_t idx, const wxString& folder);
+  void LoadMore();
+  void LoadAll();
   void OpenSelectedMessage();
   void Reply(bool forward);
   void DeleteSelected();
@@ -390,6 +396,8 @@ class MainFrame : public wxFrame {
   std::vector<std::unique_ptr<AccountWorker>> accounts_;
   win::Settings settings_;
   int unread_ = 0;
+  int want_ = 100;  // cuantos mensajes se piden; sube con «Cargar más»
+  int last_total_ = 0;  // mensajes que dijo el servidor en la ultima consulta
   int cur_account_ = -1;
   bool salir_de_verdad_ = false;  // Ctrl+Alt+F4: cerrar sin quedarse en la bandeja
 };
@@ -1009,6 +1017,9 @@ void MainFrame::BuildMenus() {
   wxMenu* ver = new wxMenu();
   ver->Append(ID_PANEL_CARPETAS, wxT("Ir a las carpetas\tF6"));
   ver->Append(ID_PANEL_MENSAJES, wxT("Ir a los mensajes"));
+  ver->AppendSeparator();
+  ver->Append(ID_CARGAR_MAS, wxT("Cargar mensajes anteriores\tCtrl+M"));
+  ver->Append(ID_CARGAR_TODO, wxT("Cargar todos los mensajes de la carpeta"));
   bar->Append(ver, wxT("&Ver"));
 
   wxMenu* mensajes = new wxMenu();
@@ -1067,9 +1078,12 @@ void MainFrame::BuildMenus() {
   }, ID_GUARDAR_ADJUNTOS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { tree_->SetFocus(); }, ID_PANEL_CARPETAS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { list_->SetFocus(); }, ID_PANEL_MENSAJES);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { LoadMore(); }, ID_CARGAR_MAS);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { LoadAll(); }, ID_CARGAR_TODO);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     wxMessageBox(
         wxT("F5: actualizar la lista de correos del servidor\n"
+            "Ctrl+M: cargar los mensajes anteriores de la carpeta\n"
             "Ctrl+N: mensaje nuevo\n"
             "Ctrl+Mayús+N: programar un envío\n"
             "Ctrl+R: responder\n"
@@ -1089,7 +1103,7 @@ void MainFrame::BuildMenus() {
     wxMessageBox(texto, wxT("Acerca de"), wxOK | wxICON_INFORMATION, this);
   }, ID_ACERCA);
 
-  wxAcceleratorEntry entries[9];
+  wxAcceleratorEntry entries[10];
   entries[0].Set(wxACCEL_NORMAL, WXK_F5, ID_COMPROBAR);
   entries[1].Set(wxACCEL_CTRL, 'N', ID_NUEVO);
   entries[2].Set(wxACCEL_CTRL | wxACCEL_SHIFT, 'N', ID_PROGRAMAR);
@@ -1100,7 +1114,8 @@ void MainFrame::BuildMenus() {
   entries[7].Set(wxACCEL_CTRL | wxACCEL_ALT, 'U', ID_ACTUALIZAR);
   // Ctrl+Alt+F4 cierra de verdad, sin pasar por la bandeja.
   entries[8].Set(wxACCEL_CTRL | wxACCEL_ALT, WXK_F4, ID_SALIR);
-  wxAcceleratorTable accel(9, entries);
+  entries[9].Set(wxACCEL_CTRL, 'M', ID_CARGAR_MAS);
+  wxAcceleratorTable accel(10, entries);
   SetAcceleratorTable(accel);
 }
 
@@ -1217,8 +1232,46 @@ void MainFrame::OpenFolder(size_t idx, const wxString& folder) {
   accounts_[idx]->open_folder = folder;
   accounts_[idx]->messages.clear();
   list_->DeleteAllItems();
-  Enqueue(idx, Job{JOB_HEADERS, folder, 0, nullptr});
+  want_ = 100;
+  Job trabajo;
+  trabajo.kind = JOB_HEADERS;
+  trabajo.folder = folder;
+  trabajo.want = want_;
+  Enqueue(idx, trabajo);
   Say(wxString::Format(wxT("Abriendo %s..."), folder.c_str()));
+}
+
+void MainFrame::LoadMore() {
+  if (cur_account_ < 0) return;
+  AccountWorker& a = *accounts_[(size_t)cur_account_];
+  if (a.open_folder.IsEmpty()) {
+    Say(wxT("Abre antes una carpeta"));
+    return;
+  }
+  want_ += 300;
+  Job trabajo;
+  trabajo.kind = JOB_HEADERS;
+  trabajo.folder = a.open_folder;
+  trabajo.want = want_;
+  Enqueue((size_t)cur_account_, trabajo);
+  Say(wxString::Format(wxT("Cargando hasta %d mensajes..."), want_));
+}
+
+void MainFrame::LoadAll() {
+  if (cur_account_ < 0) return;
+  AccountWorker& a = *accounts_[(size_t)cur_account_];
+  if (a.open_folder.IsEmpty()) {
+    Say(wxT("Abre antes una carpeta"));
+    return;
+  }
+  if (last_total_ > 0) want_ = last_total_ + 1;
+  else want_ += 1000;
+  Job trabajo;
+  trabajo.kind = JOB_HEADERS;
+  trabajo.folder = a.open_folder;
+  trabajo.want = want_;
+  Enqueue((size_t)cur_account_, trabajo);
+  Say(wxT("Cargando todos los mensajes de la carpeta. Con muchos correos puede tardar."));
 }
 
 void MainFrame::OpenSelectedMessage() {
@@ -1506,7 +1559,12 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
         list_->SetItem(row, 2, h.subject.empty() ? wxT("(sin asunto)") : W2(h.subject));
         list_->SetItem(row, 3, W2(h.date));
       }
-      Say(wxString::Format(wxT("%d mensajes en %s"), (int)a.messages.size(), r->folder.c_str()));
+      last_total_ = r->total;
+      if (r->total > (int)a.messages.size())
+        Say(wxString::Format(wxT("%d de %d mensajes en %s. Ctrl+M carga los anteriores."),
+                             (int)a.messages.size(), r->total, r->folder.c_str()));
+      else
+        Say(wxString::Format(wxT("%d mensajes en %s (todos)"), (int)a.messages.size(), r->folder.c_str()));
       break;
     case JOB_BODY:
       if (!r->ok) {
