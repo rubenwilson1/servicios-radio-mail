@@ -351,6 +351,7 @@ class MainFrame : public wxFrame {
   win::Settings settings_;
   int unread_ = 0;
   int cur_account_ = -1;
+  bool salir_de_verdad_ = false;  // Ctrl+Alt+F4: cerrar sin quedarse en la bandeja
 };
 
 wxMenu* MailTray::CreatePopupMenu() {
@@ -769,8 +770,18 @@ MainFrame::MainFrame()
   check_timer_.Start(wxMax(1, settings_.check_minutes) * 60000);
   outbox_timer_.Start(60000);
 
+  // Ctrl+Alt+F4 llega por el atajo y también por aquí: cualquiera de las dos
+  // vías marca salir_de_verdad_ para que el cierre no acabe en la bandeja.
+  Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
+    if (e.GetKeyCode() == WXK_F4 && e.ControlDown() && e.AltDown()) {
+      salir_de_verdad_ = true;
+      e.Skip();
+      return;
+    }
+    e.Skip();
+  });
   Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
-    if (wxGetKeyState(WXK_CONTROL) && wxGetKeyState(WXK_ALT)) {
+    if (salir_de_verdad_ || (wxGetKeyState(WXK_CONTROL) && wxGetKeyState(WXK_ALT))) {
       e.Skip();
       return;
     }
@@ -827,9 +838,7 @@ void MainFrame::BuildMenus() {
   archivo->Append(ID_CUENTAS, wxT("Cuentas..."));
   archivo->Append(ID_COMPROBAR, wxT("Comprobar correo ahora\tF5"));
   archivo->AppendSeparator();
-  archivo->Append(ID_ACTUALIZAR, wxT("Buscar actualizaciones\tCtrl+U"));
-  archivo->AppendSeparator();
-  archivo->Append(ID_SALIR, wxT("Salir"));
+  archivo->Append(ID_SALIR, wxT("Salir del todo\tCtrl+Alt+F4"));
   bar->Append(archivo, wxT("&Archivo"));
 
   wxMenu* edicion = new wxMenu();
@@ -855,10 +864,11 @@ void MainFrame::BuildMenus() {
 
   wxMenu* herramientas = new wxMenu();
   herramientas->Append(ID_COMPROBAR, wxT("Comprobar correo ahora\tF5"));
-  herramientas->Append(ID_ACTUALIZAR, wxT("Buscar actualizaciones\tCtrl+U"));
   bar->Append(herramientas, wxT("&Herramientas"));
 
   wxMenu* ayuda = new wxMenu();
+  ayuda->Append(ID_ACTUALIZAR, wxT("Buscar actualizaciones\tCtrl+U"));
+  ayuda->AppendSeparator();
   ayuda->Append(ID_ATAJOS, wxT("Atajos de teclado"));
   ayuda->Append(ID_ACERCA, wxT("Acerca de Servicios de Radio Mail"));
   bar->Append(ayuda, wxT("A&yuda"));
@@ -910,9 +920,9 @@ void MainFrame::BuildMenus() {
             "Supr: eliminar el mensaje\n"
             "F6: ir a las carpetas\n"
             "Ctrl+A: añadir una cuenta\n"
-            "Ctrl+U: buscar actualizaciones\n"
+            "Ctrl+U o Ctrl+Alt+U: buscar actualizaciones\n"
             "Alt+F4: cerrar a la bandeja del sistema\n"
-            "Ctrl+Alt+F4: cerrar del todo"),
+            "Ctrl+Alt+F4: cerrar del todo (desde cualquier ventana)"),
         wxT("Atajos de teclado"), wxOK | wxICON_INFORMATION, this);
   }, ID_ATAJOS);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
@@ -921,7 +931,7 @@ void MainFrame::BuildMenus() {
                  wxT("Acerca de"), wxOK | wxICON_INFORMATION, this);
   }, ID_ACERCA);
 
-  wxAcceleratorEntry entries[8];
+  wxAcceleratorEntry entries[10];
   entries[0].Set(wxACCEL_NORMAL, WXK_F5, ID_COMPROBAR);
   entries[1].Set(wxACCEL_CTRL, 'N', ID_NUEVO);
   entries[2].Set(wxACCEL_CTRL | wxACCEL_SHIFT, 'N', ID_PROGRAMAR);
@@ -929,8 +939,11 @@ void MainFrame::BuildMenus() {
   entries[4].Set(wxACCEL_CTRL | wxACCEL_SHIFT, 'R', ID_REENVIAR);
   entries[5].Set(wxACCEL_NORMAL, WXK_F6, ID_PANEL_CARPETAS);
   entries[6].Set(wxACCEL_CTRL, 'U', ID_ACTUALIZAR);
-  entries[7].Set(wxACCEL_CTRL, 'A', ID_ANADIR_CUENTA);
-  wxAcceleratorTable accel(8, entries);
+  entries[7].Set(wxACCEL_CTRL | wxACCEL_ALT, 'U', ID_ACTUALIZAR);
+  entries[8].Set(wxACCEL_CTRL, 'A', ID_ANADIR_CUENTA);
+  // Ctrl+Alt+F4 cierra de verdad, sin pasar por la bandeja.
+  entries[9].Set(wxACCEL_CTRL | wxACCEL_ALT, WXK_F4, ID_SALIR);
+  wxAcceleratorTable accel(10, entries);
   SetAcceleratorTable(accel);
 }
 

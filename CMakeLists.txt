@@ -11,6 +11,7 @@ add_library(core STATIC
   core/mime.cpp
   core/imap.cpp
   core/smtp.cpp
+  core/oauth.cpp
 )
 target_include_directories(core PUBLIC core)
 
@@ -18,7 +19,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(core PUBLIC Threads::Threads)
 
 enable_testing()
-foreach(t test_util test_mime test_imap test_smtp)
+foreach(t test_util test_mime test_imap test_smtp test_oauth)
   add_executable(${t} tests/${t}.cpp)
   target_link_libraries(${t} core)
   add_test(NAME ${t} COMMAND ${t})
@@ -32,6 +33,7 @@ if(WIN32)
     win/app_wx.cpp
     win/transport_schannel.cpp
     win/config.cpp
+    win/oauth_flow.cpp
   )
   target_include_directories(servicios_radio_correo PRIVATE core)
   target_link_libraries(servicios_radio_correo core ${wxWidgets_LIBRARIES}

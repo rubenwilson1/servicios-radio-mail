@@ -35,6 +35,15 @@ jobs:
         shell: pwsh
         run: C:\vcpkg\vcpkg.exe install --triplet x64-windows --clean-after-build
 
+      - name: Escribir el secreto del cliente OAuth
+        shell: pwsh
+        env:
+          SECRETO: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: |
+          if (-not $env:SECRETO) { Write-Error "Falta el secreto GOOGLE_OAUTH_CLIENT_SECRET"; exit 1 }
+          $linea = '#define SRM_GOOGLE_CLIENT_SECRET "' + $env:SECRETO + '"'
+          Set-Content -Path win/oauth_secret.h -Value @('#pragma once', $linea) -Encoding utf8
+
       - name: Configurar
         run: cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
 
