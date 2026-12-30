@@ -1,0 +1,54 @@
+name: Windows build, pruebas e instalador
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar
+        run: cmake -S . -B build -A x64
+
+      - name: Compilar
+        run: cmake --build build --config Release
+
+      - name: Pruebas del motor
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Instalar Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Construir el instalador
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+
+      - name: Guardar el programa suelto
+        uses: actions/upload-artifact@v4
+        with:
+          name: servicios-radio-mail-exe
+          path: build/Release/servicios_radio_correo.exe
+
+      - name: Guardar el instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: ServiciosRadioMail-Setup
+          path: installer-output/ServiciosRadioMail_Setup_DEV.exe
+
+      - name: Marca de versión para el actualizador
+        run: Set-Content -Path version.txt -Value $env:GITHUB_SHA -Encoding ascii -NoNewline
+
+      - name: Publicar la versión dev con el instalador
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete dev -y --cleanup-tag 2>$null
+          gh release create dev installer-output/ServiciosRadioMail_Setup_DEV.exe version.txt `
+            --title "dev" --notes "Versión de prueba automática del commit $env:GITHUB_SHA" --prerelease

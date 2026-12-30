@@ -1,0 +1,5 @@
+build/
+build-linux/
+installer-output/
+*.exe
+*.obj
