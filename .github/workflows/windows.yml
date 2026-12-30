@@ -48,11 +48,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dlls | Out-Null
-          Get-ChildItem build\Release\*.exe | ForEach-Object {
-            & "C:\vcpkg\vcpkg.exe" depend-info --triplet x64-windows wxwidgets 2>$null | Out-Null
-          }
-          Copy-Item C:\vcpkg\installed\x64-windows\bin\*.dll dlls -Force
-          Get-ChildItem dlls | Select-Object -First 5 Name
+          $bin = "build\vcpkg_installed\x64-windows\bin"
+          if (-not (Test-Path $bin)) { $bin = "C:\vcpkg\installed\x64-windows\bin" }
+          if (-not (Test-Path $bin)) { throw "no se encontro la carpeta de DLL de vcpkg" }
+          Copy-Item "$bin\*.dll" dlls -Force
+          Get-ChildItem dlls | Select-Object -First 8 Name
 
       - name: Instalar Inno Setup
         run: choco install innosetup --no-progress -y
