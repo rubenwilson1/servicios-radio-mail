@@ -27,7 +27,7 @@ Name: "desktopicon"; Description: "Crear un icono en el &escritorio"; GroupDescr
 
 [Files]
 Source: "build\Release\servicios_radio_correo.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\wx\lib\vc14x_x64_dll\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "C:\wx\dll\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Servicios de Radio Mail"; Filename: "{app}\servicios_radio_correo.exe"
