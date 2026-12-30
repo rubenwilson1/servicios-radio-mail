@@ -278,6 +278,8 @@ enum {
   ID_TRAY_COMPROBAR,
   ID_TRAY_AVISOS,
   ID_TRAY_SALIR,
+  ID_TIMER_CHECK,
+  ID_TIMER_OUTBOX,
 };
 
 class MainFrame;
@@ -615,8 +617,8 @@ bool MailApp::OnInit() {
 // ------------------------------------------------------------------ MainFrame
 MainFrame::MainFrame()
     : wxFrame(nullptr, wxID_ANY, wxT("Servicios de Radio Mail"), wxDefaultPosition, wxSize(1000, 660)),
-      check_timer_(this),
-      outbox_timer_(this) {
+      check_timer_(this, ID_TIMER_CHECK),
+      outbox_timer_(this, ID_TIMER_OUTBOX) {
   settings_ = win::load_settings();
   BuildMenus();
   CreateStatusBar();
@@ -926,7 +928,7 @@ void MainFrame::OpenFolder(size_t idx, const wxString& folder) {
   list_->DeleteAllItems();
   read_->SetValue(wxEmptyString);
   Enqueue(idx, Job{JOB_HEADERS, folder, 0, nullptr});
-  Say(wxString::Format(wxT("Abriendo %s..."), folder));
+  Say(wxString::Format(wxT("Abriendo %s..."), folder.c_str()));
 }
 
 void MainFrame::OpenSelectedMessage() {
@@ -1147,7 +1149,7 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
         list_->SetItem(row, 2, h.subject.empty() ? wxT("(sin asunto)") : W2(h.subject));
         list_->SetItem(row, 3, W2(h.date));
       }
-      Say(wxString::Format(wxT("%d mensajes en %s"), (int)a.messages.size(), r->folder));
+      Say(wxString::Format(wxT("%d mensajes en %s"), (int)a.messages.size(), r->folder.c_str()));
       break;
     case JOB_BODY:
       if (!r->ok) {
@@ -1168,7 +1170,7 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
         unread_ += r->new_count;
         UpdateTrayTip();
         SaveAccounts();
-        Say(wxString::Format(wxT("%d mensajes nuevos en %s"), r->new_count, W2(a.cfg.email)));
+        Say(wxString::Format(wxT("%d mensajes nuevos en %s"), r->new_count, W2(a.cfg.email).c_str()));
         if (!a.open_folder.IsEmpty() && (int)r->account == cur_account_)
           OpenFolder(r->account, a.open_folder);
       }
