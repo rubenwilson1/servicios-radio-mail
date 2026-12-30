@@ -123,6 +123,12 @@ bool SmtpClient::auth(const std::string& user, const std::string& password, std:
   return true;
 }
 
+bool SmtpClient::auth_xoauth2(const std::string& user, const std::string& access_token, std::string& err) {
+  std::string payload = "user=" + user + "\x01" + "auth=Bearer " + access_token + "\x01\x01";
+  std::string text;
+  return cmd("AUTH XOAUTH2 " + base64_encode(payload), 235, text, err);
+}
+
 bool SmtpClient::write_dot_stuffed(const std::string& message, std::string& err) {
   std::string out;
   size_t i = 0;

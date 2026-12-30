@@ -175,6 +175,33 @@ bool ImapClient::login(const std::string& user, const std::string& password, std
   return command("LOGIN " + quote(user) + " " + quote(password), un, err);
 }
 
+bool ImapClient::authenticate_xoauth2(const std::string& user, const std::string& access_token, std::string& err) {
+  std::string tag = next_tag();
+  if (!send(tag + " AUTHENTICATE XOAUTH2\r\n", err)) return false;
+  Response r;
+  if (!read_response(r, err)) return false;
+  if (!r.continuation) {
+    err = r.text.empty() ? std::string("El servidor no pidió el permiso de Google") : r.text;
+    return false;
+  }
+  std::string payload = "user=" + user + "\x01" + "auth=Bearer " + access_token + "\x01\x01";
+  if (!send(base64_encode(payload) + "\r\n", err)) return false;
+  for (;;) {
+    if (!read_response(r, err)) return false;
+    if (r.untagged) continue;
+    if (r.continuation) {
+      // El servidor manda un reto de error: se cancela con una línea vacía.
+      send("\r\n", err);
+      continue;
+    }
+    if (r.tag == tag) {
+      if (r.status == "OK") return true;
+      err = r.text.empty() ? std::string("Google no aceptó el permiso") : r.text;
+      return false;
+    }
+  }
+}
+
 bool ImapClient::list_folders(std::vector<ImapFolder>& out, std::string& err) {
   std::vector<Response> un;
   if (!command("LIST \"\" \"*\"", un, err)) return false;

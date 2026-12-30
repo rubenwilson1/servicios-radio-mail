@@ -15,6 +15,7 @@ class SmtpClient {
   bool supports(const std::string& capability) const;
   bool start_tls(const std::string& host, std::string& err);  // STARTTLS when advertised
   bool auth(const std::string& user, const std::string& password, std::string& err);
+  bool auth_xoauth2(const std::string& user, const std::string& access_token, std::string& err);
   bool send_mail(const std::string& from, const std::vector<std::string>& recipients,
                  const std::string& message, std::string& err);
   bool quit(std::string& err);

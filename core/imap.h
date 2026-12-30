@@ -38,6 +38,8 @@ class ImapClient {
   bool start(std::string& err);
   bool capability(std::string& caps, std::string& err);
   bool login(const std::string& user, const std::string& password, std::string& err);
+  // OAuth2 (XOAUTH2): Gmail y otros proveedores sin contraseña de aplicación.
+  bool authenticate_xoauth2(const std::string& user, const std::string& access_token, std::string& err);
   bool list_folders(std::vector<ImapFolder>& out, std::string& err);
   bool select_folder(const std::string& name, int& exists, long& uid_validity, std::string& err);
   // Headers of the newest messages: first_uid..last_uid, or 1:* for everything.
