@@ -2,7 +2,7 @@
 ; Instala encima de la versión que haya, con icono en el escritorio y actualización silenciosa.
 [Setup]
 AppName=Servicios de Radio Mail
-AppVersion=0.1.4
+AppVersion=0.1.5
 LicenseFile=LICENCIA.txt
 AppPublisher=Servicios de Radio
 AppPublisherURL=https://serviciosderadio.com
@@ -17,7 +17,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayName=Servicios de Radio Mail
 DisableProgramGroupPage=yes
-CloseApplications=yes
+CloseApplications=no
+RestartApplications=no
 SetupIconFile=
 
 [Languages]
@@ -42,23 +43,57 @@ Filename: "{app}\servicios_radio_correo.exe"; Flags: nowait
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM servicios_radio_correo.exe /F"; Flags: runhidden; RunOnceId: "CerrarAppAntesDeDesinstalar"
 
 [Code]
-{ Cierra la app si esta abierta antes de copiar los archivos: sin esto Inno no puede
-  sobrescribir el .exe en ejecucion y la instalacion falla a medias.
-  La app crea el mutex "ServiciosRadioMailMutex"; mientras exista, sigue abierta. }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+{ La app se cierra desde el propio instalador, sin pedir nada al usuario.
+  Se comprueba de dos formas: el mutex de la app (versiones nuevas) y, sobre todo,
+  si el .exe instalado se puede borrar (si esta en ejecucion, Windows lo impide). }
+
+function AppCerrada(): Boolean;
+var
+  ExePath: String;
+begin
+  ExePath := ExpandConstant('{app}\servicios_radio_correo.exe');
+  if not FileExists(ExePath) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  { Si el archivo se puede borrar, nadie lo tiene abierto: la app esta cerrada.
+    El instalador lo vuelve a copiar despues. }
+  Result := DeleteFile(ExePath);
+end;
+
+function MatarApp(): Boolean;
 var
   ResultCode: Integer;
   Intento: Integer;
 begin
-  Result := '';
-  NeedsRestart := False;
-  for Intento := 1 to 8 do
+  Result := False;
+  for Intento := 1 to 12 do
   begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM servicios_radio_correo.exe /F', '',
+    if AppCerrada() and (not CheckForMutexes('ServiciosRadioMailMutex')) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM servicios_radio_correo.exe', '',
          SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(700);
-    if not CheckForMutexes('ServiciosRadioMailMutex') then Exit;
+    Sleep(500);
   end;
-  if CheckForMutexes('ServiciosRadioMailMutex') then
-    Result := 'No se ha podido cerrar Servicios de Radio Mail. Cierra el programa desde el icono de la bandeja del sistema (Ctrl+Alt+F4) y vuelve a ejecutar el instalador.';
+  Result := AppCerrada() and (not CheckForMutexes('ServiciosRadioMailMutex'));
+end;
+
+{ Se intenta cerrar antes de enseñar el asistente y otra vez justo antes de copiar. }
+function InitializeSetup(): Boolean;
+begin
+  MatarApp();
+  Result := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  NeedsRestart := False;
+  if MatarApp() then
+    Result := ''
+  else
+    Result := 'No se ha podido cerrar Servicios de Radio Mail. Cierra el programa (Ctrl+Alt+F4 o el icono de la bandeja) y vuelve a ejecutar el instalador.';
 end;
