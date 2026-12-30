@@ -300,13 +300,17 @@ std::string decode_html_entities(const std::string& s) {
   return out;
 }
 
+static bool alfanum(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
 // Valor de un atributo dentro de una etiqueta ya pasada a minusculas.
 static std::string atributo(const std::string& tag, const std::string& nombre) {
   std::string low = to_lower(tag);
   std::string clave = nombre + "=";
   size_t p = low.find(clave);
   while (p != std::string::npos) {
-    bool suelto = (p == 0) || !(isalnum((unsigned char)low[p - 1]) || low[p - 1] == '-');
+    bool suelto = (p == 0) || !(alfanum(low[p - 1]) || low[p - 1] == '-');
     if (suelto) break;
     p = low.find(clave, p + 1);
   }
@@ -461,7 +465,7 @@ std::string unir_urls_partidas(const std::string& texto) {
             c == '&' || c == '%' || c == '+' || c == '#')
           signo = true;
       char ult = url.empty() ? ' ' : url.back();
-      bool por_signo = !(isalnum((unsigned char)ult));
+      bool por_signo = !alfanum(ult);
       // Una palabra corriente detras de una direccion completa no se pega;
       // una continuacion cortada a mitad si (sin mayuscula, sin acentos y con
       // la ultima parte de la ruta sin punto).

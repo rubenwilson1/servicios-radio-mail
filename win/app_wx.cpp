@@ -1314,6 +1314,7 @@ void MainFrame::BuildMenus() {
             "Ctrl+R: responder\n"
             "Ctrl+Mayús+R: reenviar\n"
             "Intro: abrir el mensaje en una ventana nueva\n"
+            "En el mensaje: Tab va a los enlaces, Intro abre el elegido y Ctrl+C lo copia\n"
             "Supr: eliminar el mensaje\n"
             "F6: ir a las carpetas\n"
             "Ctrl+U o Ctrl+Alt+U: buscar actualizaciones\n"
