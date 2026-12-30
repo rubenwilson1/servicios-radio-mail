@@ -42,39 +42,23 @@ Filename: "{app}\servicios_radio_correo.exe"; Flags: nowait
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM servicios_radio_correo.exe /F"; Flags: runhidden; RunOnceId: "CerrarAppAntesDeDesinstalar"
 
 [Code]
-{ Cierra la app si está abierta antes de copiar los archivos. }
-{ Sin esto, Inno no puede sobrescribir el .exe en ejecución y la instalación falla. }
-function SePuedeEscribir(const FileName: String): Boolean;
-var
-  F: Integer;
-begin
-  F := FileOpen(FileName, fmOpenWrite or fmShareExclusive);
-  if F <> -1 then
-  begin
-    FileClose(F);
-    Result := True;
-  end
-  else
-    Result := False;
-end;
-
+{ Cierra la app si esta abierta antes de copiar los archivos: sin esto Inno no puede
+  sobrescribir el .exe en ejecucion y la instalacion falla a medias.
+  La app crea el mutex "ServiciosRadioMailMutex"; mientras exista, sigue abierta. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
-  ExePath: String;
   Intento: Integer;
 begin
   Result := '';
   NeedsRestart := False;
-  ExePath := ExpandConstant('{app}\servicios_radio_correo.exe');
-  if not FileExists(ExePath) then Exit;
   for Intento := 1 to 8 do
   begin
-    if SePuedeEscribir(ExePath) then Exit;
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM servicios_radio_correo.exe /F', '',
          SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(700);
+    if not CheckForMutexes('ServiciosRadioMailMutex') then Exit;
   end;
-  if not SePuedeEscribir(ExePath) then
+  if CheckForMutexes('ServiciosRadioMailMutex') then
     Result := 'No se ha podido cerrar Servicios de Radio Mail. Cierra el programa desde el icono de la bandeja del sistema (Ctrl+Alt+F4) y vuelve a ejecutar el instalador.';
 end;
