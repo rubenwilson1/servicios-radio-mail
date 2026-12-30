@@ -125,8 +125,20 @@ bool SmtpClient::auth(const std::string& user, const std::string& password, std:
 
 bool SmtpClient::auth_xoauth2(const std::string& user, const std::string& access_token, std::string& err) {
   std::string payload = "user=" + user + "\x01" + "auth=Bearer " + access_token + "\x01\x01";
+  if (!t_->write_all("AUTH XOAUTH2 " + base64_encode(payload) + "\r\n", err)) return false;
+  int code = 0;
   std::string text;
-  return cmd("AUTH XOAUTH2 " + base64_encode(payload), 235, text, err);
+  if (!read_reply(code, text, err)) return false;
+  if (code == 235) return true;
+  if (code == 334) {
+    // Gmail contesta con un reto cuando el permiso no vale: se cancela con una
+    // línea vacía para que cierre el intercambio y diga el motivo real.
+    if (!t_->write_all("\r\n", err)) return false;
+    if (!read_reply(code, text, err)) return false;
+    if (code == 235) return true;
+  }
+  err = text.empty() ? std::string("Google no aceptó el permiso") : text;
+  return false;
 }
 
 bool SmtpClient::write_dot_stuffed(const std::string& message, std::string& err) {

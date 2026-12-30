@@ -73,5 +73,33 @@ int main() {
     return 1;
   }
   printf("smtp: todo correcto\n");
+  // XOAUTH2: Gmail contesta con un reto (334) cuando el permiso no vale y hay
+  // que cancelar con una linea vacia antes de leer el error definitivo.
+  {
+    FakeTransport x;
+    x.pending = "220 listo\r\n";
+    bool cancelado = false;
+    x.on_line = [&](const std::string& line) -> std::string {
+      if (line.rfind("EHLO", 0) == 0) return "250 hola\r\n";
+      if (line.rfind("AUTH XOAUTH2 ", 0) == 0) {
+        std::string decoded = base64_decode(line.substr(13));
+        if (decoded != std::string("user=ruben@example.com\x01auth=Bearer bueno\x01\x01")) {
+          return "334 eyJzdGF0dXMiOiI0MDAifQ==\r\n";
+        }
+        return "235 2.7.0 Authentication successful\r\n";
+      }
+      if (line.empty()) { cancelado = true; return "535 5.7.8 Invalid credentials\r\n"; }
+      return "500 error\r\n";
+    };
+    SmtpClient s2(&x);
+    std::string e3, caps2;
+    check(s2.start(e3), "saludo para XOAUTH2");
+    check(s2.ehlo(caps2, e3), "EHLO para XOAUTH2");
+    check(s2.auth_xoauth2("ruben@example.com", "bueno", e3), "XOAUTH2 correcto: " + e3);
+    check(!s2.auth_xoauth2("ruben@example.com", "caducado", e3), "XOAUTH2 con token malo falla");
+    check(cancelado, "cancela el reto con linea vacia");
+    check(e3.find("Invalid credentials") != std::string::npos, "cuenta el motivo real: " + e3);
+  }
+
   return 0;
 }
