@@ -15,6 +15,8 @@
 #include <wx/artprov.h>
 #include <wx/dcmemory.h>
 #include <wx/tokenzr.h>
+#include <wx/webrequest.h>
+#include <wx/uri.h>
 
 #include <condition_variable>
 #include <deque>
@@ -208,6 +210,12 @@ wxString display_message(const Message& m) {
   return out;
 }
 
+const char* kVersionUrl =
+    "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/version.txt";
+const char* kSetupUrl =
+    "https://serviciosderadio.com/software/updates/serviciosderadiomail/dev/ServiciosRadioMail_Setup_DEV.exe";
+const char* kAppVersion = "0.1.0-dev";
+
 bool read_file(const wxString& path, std::string& out) {
   FILE* f = wxFopen(path, wxT("rb"));
   if (!f) return false;
@@ -309,6 +317,7 @@ class MainFrame : public wxFrame {
   void SaveAccounts();
   void AddAccountNow(const win::AccountConfig& cfg);
   void CheckAll();
+  void CheckForUpdates(bool manual);
 
  private:
   void BuildMenus();
@@ -714,6 +723,8 @@ MainFrame::MainFrame()
     Enqueue(i, Job{JOB_CHECK, wxEmptyString, 0, nullptr});
   }
   if (accounts_.empty()) Say(wxT("Añade una cuenta con Control A para empezar"));
+  // Comprobación silenciosa de actualizaciones al arrancar (una vez).
+  CallAfter([this] { CheckForUpdates(false); });
 }
 
 MainFrame::~MainFrame() {
@@ -779,8 +790,7 @@ void MainFrame::BuildMenus() {
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { ShowAccountDialog(); }, ID_ANADIR_CUENTA);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckAll(); }, ID_COMPROBAR);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { Destroy(); }, ID_SALIR);
-  Bind(wxEVT_MENU, [this](wxCommandEvent&) { Say(wxT("Buscando actualizaciones: se avisará cuando haya")); },
-       ID_ACTUALIZAR);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckForUpdates(true); }, ID_ACTUALIZAR);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { Compose(wxEmptyString, wxEmptyString, wxEmptyString, false); },
        ID_NUEVO);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { Reply(false); }, ID_RESPONDER);
@@ -898,6 +908,37 @@ void MainFrame::Enqueue(size_t account, Job job) {
     a.jobs.push_back(std::move(job));
   }
   a.cv.notify_one();
+}
+
+void MainFrame::CheckForUpdates(bool manual) {
+  wxWebRequest req = wxWebSession::GetDefault().CreateRequest(this, wxString::FromUTF8(kVersionUrl));
+  if (!req.IsOk()) {
+    if (manual) wxMessageBox(wxT("No se pudo buscar actualizaciones; inténtalo más tarde."),
+                             wxT("Servicios de Radio Mail"), wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  req.SetStorage(wxWebRequest::Storage_Memory);
+  req.Bind(wxEVT_WEBREQUEST_STATE, [this, manual](wxWebRequestEvent& evt) {
+    if (evt.GetState() == wxWebRequest::State_Completed) {
+      wxString remote = evt.GetResponse().AsString().Trim().Trim(false);
+      if (remote == wxString::FromUTF8(kAppVersion)) {
+        if (manual) wxMessageBox(wxT("El programa ya está actualizado."), wxT("Servicios de Radio Mail"),
+                                 wxOK | wxICON_INFORMATION, this);
+        return;
+      }
+      Say(wxT("Hay una nueva versión disponible"));
+      if (wxMessageBox(wxT("Hay una nueva versión de Servicios de Radio Mail. ¿La descargo?"),
+                       wxT("Actualización"), wxYES_NO | wxICON_QUESTION, this) == wxYES) {
+        wxLaunchDefaultBrowser(wxString::FromUTF8(kSetupUrl));
+        Say(wxT("Descarga abierta en el navegador"));
+      }
+    } else if (evt.GetState() == wxWebRequest::State_Failed) {
+      if (manual) wxMessageBox(wxT("No se pudo buscar actualizaciones; inténtalo más tarde."),
+                               wxT("Servicios de Radio Mail"), wxOK | wxICON_INFORMATION, this);
+    }
+  });
+  req.Start();
+  if (manual) Say(wxT("Buscando actualizaciones..."));
 }
 
 void MainFrame::CheckAll() {
