@@ -9,8 +9,6 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
-      wxWidgets_ROOT_DIR: C:\wx
-      wxWidgets_LIB_DIR: C:\wx\lib\vc14x_x64_dll
       wxWidgets_CONFIGURATION: mswu
     steps:
       - uses: actions/checkout@v4
@@ -22,8 +20,16 @@ jobs:
           Invoke-WebRequest -Uri https://github.com/wxWidgets/wxWidgets/releases/download/v3.2.6/wxMSW-3.2.6_vc14x_x64_ReleaseDLL.7z -OutFile wx-dll.7z
           7z x wx-dev.7z -oC:\wx -y | Out-Null
           7z x wx-dll.7z -oC:\wx -y | Out-Null
-          if (-not (Test-Path C:\wx\include\wx\wx.h)) { throw "wxWidgets no se descomprimió" }
-          Get-ChildItem C:\wx\lib\vc14x_x64_dll\*.dll | Select-Object -First 5 Name
+          $h = Get-ChildItem -Path C:\wx -Recurse -Filter wx.h -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*include\wx\wx.h' } | Select-Object -First 1
+          if (-not $h) { throw 'no se encontro wx.h' }
+          $root = Split-Path (Split-Path $h.FullName -Parent) -Parent
+          $lib = Get-ChildItem -Path $root -Recurse -Directory -Filter 'vc14x_x64_dll' | Select-Object -First 1
+          if (-not $lib) { throw 'no se encontro la carpeta de librerias' }
+          New-Item -ItemType Directory -Force C:\wx\dll | Out-Null
+          Copy-Item "$($lib.FullName)\*.dll" C:\wx\dll -Force
+          "wxWidgets_ROOT_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "wxWidgets_LIB_DIR=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem C:\wx\dll\*.dll | Select-Object -First 5 Name
 
       - name: Configurar
         run: cmake -S . -B build -A x64
