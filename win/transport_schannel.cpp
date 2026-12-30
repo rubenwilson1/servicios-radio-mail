@@ -249,8 +249,11 @@ bool SchannelTransport::handshake(const std::string& host, std::string& err) {
     outdesc.cBuffers = 1;
     outdesc.pBuffers = &outbuf;
 
+    // Primera llamada: no hay contexto de entrada y se crea uno nuevo.
+    // Siguientes: se continua el contexto existente y NO se pide uno nuevo
+    // (si se pide, Windows devuelve SEC_E_INVALID_TOKEN y el saludo se rompe).
     ss = InitializeSecurityContextA(cred, first ? nullptr : ctx, (SEC_CHAR*)host.c_str(), req, 0, 0,
-                                    raw_.empty() ? nullptr : &indesc, 0, first ? nullptr : ctx, &outdesc,
+                                    raw_.empty() ? nullptr : &indesc, 0, first ? ctx : nullptr, &outdesc,
                                     &flags, &expiry);
     {
       char l[160];
@@ -336,13 +339,16 @@ bool SchannelTransport::write_all(const std::string& data, std::string& err) {
   while (off < data.size()) {
     size_t chunk = data.size() - off;
     if (chunk > 16384) chunk = 16384;
+    // Copia propia: EncryptMessage cifra EN EL SITIO, y no se le puede dar
+    // memoria de solo lectura ni la cadena original del que llama.
+    std::vector<char> claro(data.begin() + off, data.begin() + off + chunk);
     SecBuffer bufs[4];
     bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
     bufs[0].pvBuffer = nullptr;
     bufs[0].cbBuffer = 0;
     bufs[1].BufferType = SECBUFFER_DATA;
-    bufs[1].pvBuffer = (void*)(data.data() + off);
-    bufs[1].cbBuffer = (unsigned long)chunk;
+    bufs[1].pvBuffer = claro.empty() ? nullptr : &claro[0];
+    bufs[1].cbBuffer = (unsigned long)claro.size();
     bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
     bufs[2].pvBuffer = nullptr;
     bufs[2].cbBuffer = 0;
