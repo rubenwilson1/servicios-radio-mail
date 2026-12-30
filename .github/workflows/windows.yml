@@ -20,6 +20,9 @@ jobs:
           Invoke-WebRequest -Uri https://github.com/wxWidgets/wxWidgets/releases/download/v3.2.6/wxMSW-3.2.6_vc14x_x64_ReleaseDLL.7z -OutFile wx-dll.7z
           7z x wx-dev.7z -oC:\wx -y | Out-Null
           7z x wx-dll.7z -oC:\wx -y | Out-Null
+          Write-Host '--- contenido de C:\wx ---'
+          Get-ChildItem C:\wx | Select-Object Name | Format-Table | Out-String | Write-Host
+          Get-ChildItem C:\wx -Recurse -Filter wx.h -ErrorAction SilentlyContinue | Select-Object -First 5 FullName | Format-Table | Out-String | Write-Host
           $h = Get-ChildItem -Path C:\wx -Recurse -Filter wx.h -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*include\wx\wx.h' } | Select-Object -First 1
           if (-not $h) { throw 'no se encontro wx.h' }
           $root = Split-Path (Split-Path $h.FullName -Parent) -Parent
