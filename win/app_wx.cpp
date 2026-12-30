@@ -1372,8 +1372,6 @@ void MainFrame::CheckAll(bool forzar) {
   if (paradas > 0)
     Say(wxString::Format(wxT("Comprobación parada en %d cuenta(s) con la contraseña rechazada. "
                              "Edita la cuenta para corregirla."), paradas));
-  if (cur_account_ >= 0 && !accounts_[(size_t)cur_account_]->open_folder.IsEmpty())
-    OpenFolder((size_t)cur_account_, accounts_[(size_t)cur_account_]->open_folder);
   Say(wxT("Comprobando el correo..."));
 }
 
@@ -1817,7 +1815,15 @@ void MainFrame::OnResult(std::shared_ptr<Result> r) {
         break;
       }
       Say(wxT("Mensaje borrado"));
-      if (!a.open_folder.IsEmpty()) OpenFolder(r->account, a.open_folder);
+      if ((int)r->account == cur_account_) {
+        for (auto it = a.messages.begin(); it != a.messages.end(); ++it) {
+          if (it->uid == r->uid) {
+            a.messages.erase(it);
+            break;
+          }
+        }
+        list_->SetSource(&a.messages);
+      }
       break;
     case JOB_SEND:
       if (!r->ok) {
